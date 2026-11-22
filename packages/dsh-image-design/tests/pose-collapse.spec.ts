@@ -16,6 +16,7 @@ import * as THREE from 'three'
 import { POSES, poseJoints } from '../src/client/mannequin/poses.ts'
 import { applyRigPose, type RigBinding } from '../src/client/mannequin/rig.ts'
 import { loadRigFixture } from './helpers/rig-fixture.ts'
+import { accumulateCorrective, bakeCorrective, KNEE_CORRECTIVE_SPECS, type CorrectiveInput } from '../src/client/mannequin/corrective.ts'
 
 const fixture = loadRigFixture()
 const binding = { bones: fixture.bones, zSign: fixture.zSign } as unknown as RigBinding
@@ -58,7 +59,7 @@ function ringRadius(band: number[], axis: THREE.Vector3, center: THREE.Vector3, 
   return sum / Math.max(1, band.length)
 }
 
-function skinAll(joints: ReturnType<typeof poseJoints>): Float32Array {
+function skinAll(joints: ReturnType<typeof poseJoints>, corr?: Map<number, THREE.Vector3>): Float32Array {
   applyRigPose(binding, joints)
   fixture.root.updateMatrixWorld(true)
   const { position, skinIndex, skinWeight, boneList, boneInverses } = fixture
@@ -66,7 +67,8 @@ function skinAll(joints: ReturnType<typeof poseJoints>): Float32Array {
   const m = new THREE.Matrix4()
   const v = new THREE.Vector3()
   for (let i = 0; i < position.count; i++) {
-    const px = position.getX(i), py = position.getY(i), pz = position.getZ(i)
+    const c = corr?.get(i)
+    const px = position.getX(i) + (c?.x ?? 0), py = position.getY(i) + (c?.y ?? 0), pz = position.getZ(i) + (c?.z ?? 0)
     let x = 0, y = 0, z = 0
     for (let k = 0; k < 4; k++) {
       const w = skinWeight.getComponent(i, k)
@@ -81,6 +83,33 @@ function skinAll(joints: ReturnType<typeof poseJoints>): Float32Array {
     out[i * 3] = x; out[i * 3 + 1] = y; out[i * 3 + 2] = z
   }
   return out
+}
+
+// ── 矫正层（009 Phase 2）：夹具上烘焙膝位移场，蒙皮前叠加 ──
+const bindHipsPos = fixture.byName.get('mixamorigHips')!.position.clone()
+const corrInput: CorrectiveInput = {
+  position: Float32Array.from({ length: fixture.position.count * 3 }, (_, i) => fixture.position.array[i] as number),
+  vertexCount: fixture.position.count,
+  skinIndex: fixture.skinIndex,
+  skinWeight: fixture.skinWeight,
+  boneIndex: (name) => fixture.boneList.findIndex((b) => b.name === name),
+  bindBonePos: (idx) => fixture.bindWorld.get(fixture.boneList[idx].name)?.clone() ?? new THREE.Vector3(),
+  skinMatrixOf: (idx) => new THREE.Matrix4()
+    .multiplyMatrices(fixture.boneList[idx].matrixWorld, fixture.boneInverses[idx]),
+  poseTo: (joints) => {
+    const hips = fixture.byName.get('mixamorigHips')
+    if (hips !== undefined) hips.position.copy(bindHipsPos)
+    applyRigPose(binding, joints)
+    fixture.root.updateMatrixWorld(true)
+  },
+}
+const corrective = bakeCorrective(corrInput, KNEE_CORRECTIVE_SPECS)
+
+/** 蒙皮（含矫正层）：与实机同一事实源（viewer 的 overlay 同模块）。 */
+function skinAllCorrected(joints: ReturnType<typeof poseJoints>): Float32Array {
+  const corr = new Map<number, THREE.Vector3>()
+  accumulateCorrective(corrective, joints, corr)
+  return skinAll(joints, corr)
 }
 
 describe('关节不塌陷（膝盖压扁门禁）', () => {
@@ -102,19 +131,19 @@ describe('关节不塌陷（膝盖压扁门禁）', () => {
   })
 
   for (const pose of POSES) {
-    it(`${pose.id}（${pose.title}）：膝环半径不塌陷`, () => {
-      const sk = skinAll(poseJoints(pose.id))
+    it(`${pose.id}（${pose.title}）：膝环半径不塌陷（矫正层全角度 ≥ 0.97）`, () => {
+      // 裸 LBS 基准（矫正层不参与时的比值，打印对比用）
+      const raw = skinAll(poseJoints(pose.id))
+      const sk = skinAllCorrected(poseJoints(pose.id))
       const center = fixture.byName.get(KNEE_L.center)!.getWorldPosition(new THREE.Vector3())
       const axis = fixture.byName.get(KNEE_L.axis)!.getWorldPosition(new THREE.Vector3()).sub(center).normalize()
-      const r = ringRadius(band, axis, center, sk)
-      const ratio = r / base
-      // 阈值随屈曲角放宽：LBS 的塌陷量随屈曲角单调上升（实测 80°→93%、
-      // 100°→88%、143°→79%），跪坐要坐在脚跟上、膝必须折 140° 以上，
-      // 这是 LBS 的固有极限（要彻底解决得换 DQS 蒙皮）。
-      const kneeAngle = Math.abs(poseJoints(pose.id).kneeL?.x ?? 0)
-      const floor = kneeAngle > 1.8 ? 0.76 : 0.88
-      expect(ratio, `${pose.id} 膝环半径比 ${(ratio * 100).toFixed(1)}%（下限 ${(floor * 100).toFixed(0)}%）`)
-        .toBeGreaterThanOrEqual(floor)
+      const ratio = ringRadius(band, axis, center, sk) / base
+      const rawRatio = ringRadius(band, axis, center, raw) / base
+      console.log(`${pose.id}: 裸 LBS ${(rawRatio * 100).toFixed(1)}% → 矫正 ${(ratio * 100).toFixed(1)}%`)
+      // 2026-11-22 Phase 2：角度 bin 矫正位移场上线后，LBS 固有塌缩
+      // （80°→93%、100°→88%、143°→79%）被逐 bin 补回，全角度一个下限 ✓
+      expect(ratio, `${pose.id} 膝环半径比 ${(ratio * 100).toFixed(1)}%（裸 LBS ${(rawRatio * 100).toFixed(1)}%）`)
+        .toBeGreaterThanOrEqual(0.97)
     })
   }
 })

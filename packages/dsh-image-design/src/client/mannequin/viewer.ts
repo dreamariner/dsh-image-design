@@ -18,6 +18,7 @@ import { computeCameraPose, type OrbitState, type ShotKind } from './camera.ts'
 import { poseJoints, type JointRotations } from './poses.ts'
 import { parseMorphAssets, BODY_GLB_FILE, MORPH_BIN_FILE, MORPH_MANIFEST_FILE, type MorphAssets } from './morph.ts'
 import { applyPreciseShape, writePositionToGeometry, type PreciseBodyParams } from './shape3.ts'
+import { accumulateCorrective, bakeCorrective, KNEE_CORRECTIVE_SPECS, type CorrectiveData, type CorrectiveInput } from './corrective.ts'
 import { buildSuit, applySuitDeform, SUIT_COLOR, SUIT_ROUGHNESS, type SuitBuild } from './suit.ts'
 import { PoseSolver, type EndEffectorId, type PoseTargets, type Vec3 } from './solver.ts'
 import { createSolverHost, type MannequinGeometry } from './host.ts'
@@ -164,6 +165,13 @@ export function createViewer(
   let host: ReturnType<typeof createSolverHost> | null = null
   /** rebind 的防抖键（morph 参数没变就不重测，滑杆拖动不抖）。 */
   let lastRebindKey = ''
+  /** 解剖矫正层（009 Phase 2）：bind 变化后重烘焙，姿势变化时叠加到 base 上。 */
+  let correctiveData: CorrectiveData | null = null
+  /** 形变后的 bind base（米）：矫正位移的叠加基准（applyBody 每次刷新）。 */
+  let corrBaseM: Float32Array | null = null
+  const correctiveOverlay = new Map<number, THREE.Vector3>()
+  /** 上一次写进 geometry 的矫正索引（新姿势换了索引集，旧的要清掉）。 */
+  let correctiveApplied: number[] = []
   /** 意图目标（拖肢体 / 切预设改它）。 */
   let currentTargets: PoseTargets | null = null
   /** 身体尺寸（按体型算目标用）。 */
@@ -246,6 +254,9 @@ export function createViewer(
     // 3) 写回 geometry（dm → m，GLB 顶点是米制）
     writePositionToGeometry(skinMesh.geometry, result.position, 0.1)
     skinMesh.geometry.computeBoundingSphere()
+    // 3.1) 矫正层的叠加基准刷新（base 变了，位移场要重烘焙）
+    corrBaseM = new Float32Array(skinMesh.geometry.getAttribute('position').array as Float32Array)
+    bakeCorrectives()
     // 3.5) 紧身衣壳重建：布料贴合形变后的新体形（性别/罩杯/胖瘦 morph 后跟随）
     if (suitBuild !== null && suitMesh !== null) {
       const bodyPos = skinMesh.geometry.getAttribute('position').array as Float32Array
@@ -281,6 +292,83 @@ export function createViewer(
     dirty = true
   }
 
+  /**
+   * 烘焙膝矫正位移场（009 Phase 2）：bind（含体型 morph）变化后调用。
+   * 烘焙会把骨架摆到各 bin 姿势，收尾恢复当前姿势 + 重写矫正层 ✓。
+   */
+  const bakeCorrectives = (): void => {
+    if (model === null || skinMesh === null || binding === null || corrBaseM === null) return
+    const b = binding
+    const m = model
+    const sm = skinMesh
+    const geom = sm.geometry
+    const boneList = sm.skeleton.bones
+    const nameToIdx = new Map<string, number>()
+    boneList.forEach((bone, i) => nameToIdx.set(bone.name, i))
+    const bindHipsPos = b.boneRest.get(BONE.hips)?.clone() ?? null
+    const modelInv = new THREE.Matrix4()
+    const input: CorrectiveInput = {
+      position: corrBaseM,
+      vertexCount: corrBaseM.length / 3,
+      skinIndex: geom.getAttribute('skinIndex') as THREE.BufferAttribute,
+      skinWeight: geom.getAttribute('skinWeight') as THREE.BufferAttribute,
+      boneIndex: (n) => nameToIdx.get(n) ?? -1,
+      bindBonePos: (idx) => b.boneRest.get(boneList[idx].name)?.clone() ?? new THREE.Vector3(),
+      skinMatrixOf: (idx) => {
+        modelInv.copy(m.matrixWorld).invert()
+        return new THREE.Matrix4()
+          .multiplyMatrices(modelInv, boneList[idx].matrixWorld)
+          .multiply(sm.skeleton.boneInverses[idx])
+      },
+      poseTo: (joints) => {
+        const hips = b.byName.get(BONE.hips)
+        if (hips !== undefined && bindHipsPos !== null) hips.position.copy(bindHipsPos)
+        applyRigPose(b, joints)
+        m.updateMatrixWorld(true)
+      },
+    }
+    correctiveData = bakeCorrective(input, KNEE_CORRECTIVE_SPECS)
+    restorePoseAfterBake(bindHipsPos)
+    applyCorrectiveOverlay(currentPose)
+  }
+
+  /** 烘焙收尾：骨架从最后一个 bin 姿势恢复到当前姿势。 */
+  const restorePoseAfterBake = (bindHipsPos: THREE.Vector3 | null): void => {
+    if (model === null || binding === null) return
+    const hips = binding.byName.get(BONE.hips)
+    if (hips !== undefined) {
+      if (currentTargets !== undefined && currentTargets !== null) {
+        hips.position.set(currentTargets.root.x, currentTargets.root.y, currentTargets.root.z)
+      } else if (bindHipsPos !== null) {
+        hips.position.copy(bindHipsPos)
+      }
+    }
+    applyRigPose(binding, currentPose)
+    model.updateMatrixWorld(true)
+  }
+
+  /** 把矫正位移写进 geometry：base + overlay（换姿势时先清旧索引集）。 */
+  const applyCorrectiveOverlay = (joints: JointRotations): void => {
+    if (skinMesh === null || corrBaseM === null || correctiveData === null) return
+    accumulateCorrective(correctiveData, joints, correctiveOverlay)
+    const attr = skinMesh.geometry.getAttribute('position') as THREE.BufferAttribute
+    const arr = attr.array as Float32Array
+    for (const i of correctiveApplied) {
+      arr[i * 3] = corrBaseM[i * 3]
+      arr[i * 3 + 1] = corrBaseM[i * 3 + 1]
+      arr[i * 3 + 2] = corrBaseM[i * 3 + 2]
+    }
+    const next: number[] = []
+    for (const [i, d] of correctiveOverlay) {
+      arr[i * 3] = corrBaseM[i * 3] + d.x
+      arr[i * 3 + 1] = corrBaseM[i * 3 + 1] + d.y
+      arr[i * 3 + 2] = corrBaseM[i * 3 + 2] + d.z
+      next.push(i)
+    }
+    correctiveApplied = next
+    if (next.length > 0) attr.needsUpdate = true
+  }
+
   const applyPose = (joints: JointRotations, root?: Vec3): void => {
     currentPose = joints
     if (binding === null) return
@@ -288,6 +376,7 @@ export function createViewer(
       binding.byName.get(BONE.hips)!.position.set(root.x, root.y, root.z)
     }
     applyRigPose(binding, joints)
+    applyCorrectiveOverlay(joints)
     reground()
     refreshPoseHeight()
     applyCamera()

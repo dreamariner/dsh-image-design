@@ -17,7 +17,7 @@
 
 import * as THREE from 'three'
 import { JOINT_NAMES } from './body.ts'
-import { JOINT_BONES, type RigBinding } from './rig.ts'
+import { JOINT_BONES, JOINT_CHILD, type RigBinding } from './rig.ts'
 import type { JointRotations } from './poses.ts'
 import {
   solveTwoBone, solveHandOrientation, makeHandFrame, localQuatToPoseEuler,
@@ -25,6 +25,7 @@ import {
 } from './ik.ts'
 import type { EllipsoidSegment } from './contact.ts'
 import type { BodyCloud } from './sphere-cloud.ts'
+import { ANATOMY_LIMITS, clampJointAnatomy, jointComfort } from './anatomy.ts'
 
 export type EndEffectorId = 'handL' | 'handR' | 'footL' | 'footR'
 
@@ -1621,6 +1622,11 @@ export class PoseSolver {
       joints.neck = { x: pitch * (1 - share * 2), y: 0, z: 0 }
     }
 
+    // 解剖夹取（Phase 4）：全部关节角落定后过一遍 swing-twist 限位
+    //（欧拉区间的替代表达：屈曲角/扭转角直接成为约束变量，方向依赖锥
+    // 天然表达「髋前屈 120°、后伸只有 30°」这类解剖事实 ✓）
+    this.clampAnatomyAll()
+
     // 应用姿势 → 只蒙皮碰撞探针 + 球云球心顶点（碰撞测量用）
     const allProbes: number[] = []
     this.probeRanges.clear()
@@ -1652,6 +1658,63 @@ export class PoseSolver {
       }
       this.probeOffsets.set(id, offsets)
     }
+  }
+
+  /**
+   * 解剖夹取（Phase 4）：16 关节的局部旋转过 swing-twist 限位。
+   *
+   * @param joints 就地修改
+   */
+  private clampAnatomyAll(): void {
+    const joints = this.currentJoints
+    const zSign = this.host.binding.zSign
+    for (const j of JOINT_NAMES) {
+      const anatomy = ANATOMY_LIMITS[j]
+      if (anatomy === undefined) continue
+      const axis = this.childAxisOf(j)
+      if (axis === null) continue
+      const r = joints[j]
+      if (r === undefined) continue
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(r.x, r.y, r.z * zSign, 'XYZ'))
+      const clamped = clampJointAnatomy(q, axis, anatomy)
+      joints[j] = localQuatToPoseEuler(clamped, zSign)
+    }
+  }
+
+  /** 关节的 twist 轴（子骨方向，bind 局部系）。 */
+  private childAxisOf(joint: string): THREE.Vector3 | null {
+    const binding = this.host.binding
+    // 末端关节（腕/踝）的子骨不在 JOINT_CHILD 里，用骨局部位置（HandEnd/ToeBase）
+    const boneChildOf: Record<string, string> = {
+      wristL: 'mixamorigLeftHandEnd', wristR: 'mixamorigRightHandEnd',
+      ankleL: 'mixamorigLeftToeBase', ankleR: 'mixamorigRightToeBase',
+    }
+    const boneChild = boneChildOf[joint]
+    if (boneChild !== undefined) {
+      const v = binding.boneRestLocal.get(boneChild)
+      return v !== undefined && v.lengthSq() > 1e-12 ? v.clone().normalize() : null
+    }
+    const childJoint = JOINT_CHILD[joint as keyof typeof JOINT_CHILD]
+    if (childJoint === undefined) return null
+    const v = binding.restLocal.get(childJoint)
+    return v !== undefined && v.lengthSq() > 1e-12 ? v.clone().normalize() : null
+  }
+
+  /** 舒适度（Phase 4）：各关节的限位利用率（0 = 舒适，1 = 顶死）。 */
+  debugComfort(): Record<string, { swing: number; twist: number }> {
+    const out: Record<string, { swing: number; twist: number }> = {}
+    const zSign = this.host.binding.zSign
+    for (const j of JOINT_NAMES) {
+      const anatomy = ANATOMY_LIMITS[j]
+      if (anatomy === undefined) continue
+      const axis = this.childAxisOf(j)
+      const r = this.currentJoints[j]
+      if (anatomy === undefined || axis === null || r === undefined) continue
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(r.x, r.y, r.z * zSign, 'XYZ'))
+      const c = jointComfort(q, axis, anatomy)
+      out[j] = { swing: c.swingUtil, twist: c.twistUtil }
+    }
+    return out
   }
 
   /**

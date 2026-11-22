@@ -9,8 +9,8 @@ importers:
   .:
     devDependencies:
       '@dreamariner/dsh-ctl':
-        specifier: link:../create-dsh-plugin/packages/dsh-ctl
-        version: link:../create-dsh-plugin/packages/dsh-ctl
+        specifier: ^0.6.0
+        version: 0.6.0
       '@types/node':
         specifier: ^24
         version: 24.19.2
@@ -49,8 +49,8 @@ importers:
         specifier: 3.19.0
         version: 3.19.0
       '@dreamariner/dsh-ctl':
-        specifier: link:../../../create-dsh-plugin/packages/dsh-ctl
-        version: link:../../../create-dsh-plugin/packages/dsh-ctl
+        specifier: ^0.6.0
+        version: 0.6.0
       '@gltf-transform/core':
         specifier: ^4.5.1
         version: 4.5.1
@@ -167,6 +167,11 @@ packages:
 
   '@deepseek-ai/schemastery@3.19.0':
     resolution: {integrity: sha512-bDXoYQa7ghAhmdYD5VPlzKxEzJV/aKkz5l4V5h1u06z8GAPN1ROewSjvR9WiXhpa52E9fng8lpH5QdCRIQgnyQ==}
+
+  '@dreamariner/dsh-ctl@0.6.0':
+    resolution: {integrity: sha512-dycBuc//JQ99DMKi2CLw/rhVf5ITdzOnSwr8GsmxjeDas/K8Y2cDFqx2FLC9n2poDRQ32KOOIUiJqpihUlr0Sg==}
+    engines: {node: '>=20'}
+    hasBin: true
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -1218,6 +1223,8 @@ snapshots:
     dependencies:
       '@deepseek-ai/cosmokit': 1.9.0
       '@standard-schema/spec': 1.1.0
+
+  '@dreamariner/dsh-ctl@0.6.0': {}
 
   '@emnapi/core@2.0.0-beta.2':
     dependencies:

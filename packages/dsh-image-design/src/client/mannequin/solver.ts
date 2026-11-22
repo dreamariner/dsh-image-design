@@ -233,6 +233,9 @@ function surfaceTangent(seg: EllipsoidSegment, t: number, dir: THREE.Vector3): T
 // 紧张臂（a-pose，链松弛仅 3cm）的肘也拉向后 → 前臂为够到原手位前折 44°，
 // 手顺前臂 → 整条臂看着像腕折（用户多轮截图的真身）。近似绑定上臂方向时：
 // 紧张臂肘 ≈ 绑定位 ✓，松弛臂（run）肘垂到肩下 ✓，'up' 保留（叉腰类）。
+/** 腿的 IK pole：膝盖永远朝前（不反关节，与 solveIk 的腿段同一口径 ✓）。 */
+const LEG_POLE = new THREE.Vector3(0, 0, 1).normalize()
+
 const POLE_CANDIDATES: readonly { key: string; dir: [number, number, number] }[] = [
   { key: 'back', dir: [0.5, -0.85, -0.15] },
   { key: 'out', dir: [1, -0.85, -0.1] },
@@ -368,6 +371,17 @@ export class PoseSolver {
   private armShrunk: Record<'Left' | 'Right', boolean> = { Left: false, Right: false }
   /** 是否已做过首次 setTargets（决定要不要规范复位）。 */
   private initialized = false
+  /** 最近一个子步的链节修正次数（诊断用；debugChain 读）。 */
+  private chainCorrectionCount = 0
+  /**
+   * 链节投影的**持久偏移**（末端 goal 相对意图的附加位移）。
+   *
+   * 为什么必须是状态：链节（前臂/小腿）穿透时把 goal 沿外向挪，但 refreshGoals
+   * 每子步从原始意图重算 goal —— 一次性位移形成「挪→抹→挪」2 周期（2026-11-22
+   * 实测：goal 在两点间振荡、姿势不动、永不落定）✗。偏移持久化后单调累积、
+   * 链清空后衰减（×0.85/子步）→ 收敛 ✓。setTargets(reset) 清零 ✓。
+   */
+  private chainOffsets = new Map<EndEffectorId, THREE.Vector3>()
   /** 探针顶点的蒙皮后位置（按探针顺序，xyz 连续）。 */
   private probePositions: Float32Array | null = null
   /**
@@ -482,6 +496,7 @@ export class PoseSolver {
     this.isSettled = false
     if (reset) {
       // 规范复位：骨骼先回到绑定姿态（零关节表），再由粒子解算接管
+      this.chainOffsets.clear()
       this.currentJoints = this.zeroJoints()
       for (const p of this.particles.values()) {
         p.pos.copy(p.goal)
@@ -641,10 +656,16 @@ export class PoseSolver {
   /** 推进 n 个子步（默认 substepsPerStep），返回当前关节表。 */
   step(substeps = this.cfg.substepsPerStep): JointRotations {
     for (let i = 0; i < substeps; i++) {
+      this.chainCorrectionCount = 0
       this.substep()
       if (this.isSettled) break
     }
     return this.currentJoints
+  }
+
+  /** 诊断：最近一个子步的链节修正触发次数。 */
+  debugChain(): number {
+    return this.chainCorrectionCount
   }
 
   /** 推进到落定（固定子步上限 → 确定性）。 */
@@ -798,10 +819,11 @@ export class PoseSolver {
       if (t === undefined) continue
       const g = this.resolveGoal(id, t)
       if (g === null) continue
-      // 目标 = **可达域 ∩ 体外**：两者的交集才算「手臂够得到且不穿身体」。
-      // 只做体外投影 → 目标可能压根够不着 → 手臂被拉直横扫身体（实测上臂插进
-      // 胸口 112mm）；只做可达域夹取 → 目标可能落在身体里 → 手插进身体 ✓。
-      // 两步交替两轮 → 逼近交集（确定性：每子步同输入同结果 ✓）。
+      // 目标 = **可达域 ∩ 体外 ∩ 地面上**：三者的交集才算「手臂够得到、不穿身体、
+      // 不插进地里」。只做体外投影 → 目标可能压根够不着 → 手臂被拉直横扫身体
+      // （实测上臂插进胸口 112mm）；只做可达域夹取 → 目标可能落在身体里 → 手插进
+      // 身体；脚目标不做地面钳制 → 可达域夹取在目标过近时沿方向外推到地下
+      // （fuzz 实测 sole −134mm）✓。两步交替两轮 → 逼近交集（确定性 ✓）。
       // 采样用绑定姿态的静态手形状（volumeSamples）→ 投影是 (意图, 体段) 的
       // 确定函数，没有「姿势 → 采样 → 目标 → 姿势」的反馈环 → 平滑收敛 ✓。
       {
@@ -832,12 +854,68 @@ export class PoseSolver {
             : this.foreDirOf(id, goal)
           if (!anchored) this.projectOutOfBody(goal, id, projForward, projNormal)
         }
+        if (!isHand) this.projectFootGoal(side, goal)
+        // 链节投影持久偏移（在投影**之后**叠加：偏移方向朝体外，不会被投影抵消）
+        const off = this.chainOffsets.get(id)
+        if (off !== undefined && off.lengthSq() > 1e-12) goal.add(off)
         p.goal.copy(goal)
       }
       // 朝向**无条件**刷新（含置空）：目标从「带朝向」换成「只有位置」时，
       // 必须把旧朝向丢掉，否则手会一直保持上一个姿势的手型（拧着）。
       p.forward = g.forward === null ? null : g.forward.clone()
       p.normal = g.normal === null ? null : g.normal.clone()
+    }
+  }
+
+  /**
+   * 脚目标的地面钳制 + 腿链投影（Phase 3a，2026-11-22）。
+   *
+   * ① 地面钳制：踝目标不得低于「踝高 × 0.8」。可达域夹取在目标比 minDist 还近时
+   *   会沿方向**外推**（保持方向、拉到可达边界），方向朝下时踝被推到地下
+   *   （fuzz 实测 sole −134mm）✓。0.8 系数给 pitch 留量（跪坐 pitch 52° 时踝
+   *   合法高度 0.131 > 0.8×踝高 ✓；平脚贴地时踝正好在踝高 ✓）。
+   * ② 腿链投影：膝 / 小腿中点不得插进躯干与对侧腿。旧架构里下肢**没有任何**
+   *   接触约束（fuzz 实测大腿入躯干 98mm）—— 把脚目标沿最深穿点的外向挪，
+   *   IK 重解时膝跟着让出（「改善即收」：每轮验证穿深变浅才继续，2 轮上限）✓。
+   */
+  private projectFootGoal(side: 'Left' | 'Right', goal: THREE.Vector3): void {
+    // ① 地面钳制
+    const floor = this.cfg.groundY + this.metrics.foot.height * 0.8
+    if (goal.y < floor) goal.y = floor
+    // ② 腿链投影
+    const binding = this.host.binding
+    const hJoint = side === 'Left' ? 'hipL' : 'hipR'
+    const kJoint = side === 'Left' ? 'kneeL' : 'kneeR'
+    const aJoint = side === 'Left' ? 'ankleL' : 'ankleR'
+    const upperOffset = binding.restLocal.get(kJoint) as THREE.Vector3
+    const foreOffset = binding.restLocal.get(aJoint) as THREE.Vector3
+    const hipPos = this.host.boneAt(JOINT_BONES[hJoint])
+    const parentQuat = this.host.boneParentQuat(JOINT_BONES[hJoint])
+    const chain = { shoulderPos: hipPos, parentQuat, upperOffset, foreOffset }
+    // 腿链不与**自己**碰撞（大腿/小腿邻接）；躯干、头、对侧腿照常挡路 ✓
+    const ownPrefix = side === 'Left' ? 'left' : 'right'
+    const exclude = (part: string): boolean => part.startsWith(ownPrefix)
+    const cloud = this.host.cloud()
+    for (let round = 0; round < 2; round++) {
+      const target = clampToReach(hipPos, goal, upperOffset.length(), foreOffset.length(), JOINT_LIMITS.kneeFlexMaxDeg)
+      if (target.y < floor) target.y = floor
+      const ik = solveTwoBone(chain, target, LEG_POLE)
+      // 链采样：大腿中点 / 膝 / 小腿中点
+      const samples = [
+        hipPos.clone().add(ik.elbowPos).multiplyScalar(0.5),
+        ik.elbowPos.clone(),
+        ik.elbowPos.clone().add(target).multiplyScalar(0.5),
+      ]
+      let deepest = Infinity
+      let outward: THREE.Vector3 | null = null
+      for (const s of samples) {
+        const hit = cloud.deepest(s, exclude)
+        if (hit !== null && hit.gap < deepest) { deepest = hit.gap; outward = hit.outward }
+      }
+      if (outward === null || deepest >= -0.008) break
+      // 脚目标沿外向挪（「改善即收」：下一轮验证穿深变浅才继续）
+      goal.addScaledVector(outward, Math.min(0.06, -deepest * 1.5))
+      if (goal.y < floor) goal.y = floor
     }
   }
 
@@ -1335,6 +1413,11 @@ export class PoseSolver {
     const binding = this.host.binding
     const zSign = binding.zSign
 
+    // 链节目标投影（Phase 3a）：必须在 IK 读 goal **之前**（refreshGoals 每子步
+    // 会从原始意图重算 goal，末尾的位移会被覆盖——2026-11-22 实测零效果）✓。
+    // 采样点用当前骨位（= 上一子步姿势，1 子步滞后，确定性 ✓）。
+    this.projectChainGoals()
+
     for (const side of ['Left', 'Right'] as const) {
       const p = this.particles.get(side === 'Left' ? 'handL' : 'handR')
       if (p === undefined) continue
@@ -1463,6 +1546,12 @@ export class PoseSolver {
       const parentQuat = this.host.boneParentQuat(JOINT_BONES[hJoint])
       // 与手臂同理由：IK 跟踪已投影的目标（p.goal），不跟踪被接触推挤的粒子 ✓
       const target = clampToReach(hipPos, p.goal, upperOffset.length(), foreOffset.length(), JOINT_LIMITS.kneeFlexMaxDeg)
+      // 地面钳制钉在**解出的 target** 上（不只是 goal）：可达域夹取在目标过近时
+      // 沿方向外推，外推点可以低过 goal（fuzz 实测 sole −134mm，goal 钳制拦不住）✓
+      {
+        const floor = this.cfg.groundY + this.metrics.foot.height * 0.8
+        if (target.y < floor) target.y = floor
+      }
       // 膝的 pole：向前（膝盖永远朝前，不会反关节 ✓）
       const ik = solveTwoBone({ shoulderPos: hipPos, parentQuat, upperOffset, foreOffset }, target, tmpC.set(0, 0, 1).normalize())
       joints[hJoint] = localQuatToPoseEuler(ik.shoulderLocal, zSign)
@@ -1474,6 +1563,50 @@ export class PoseSolver {
         JOINT_LIMITS.anklePlantarMaxDeg,
       )
       joints[aJoint] = { x: (pitch * Math.PI) / 180, y: 0, z: 0 }
+      // 自动平脚（Phase 3a）：pitchDeg 只约束「脚相对小腿」，小腿一斜（深蹲小腿
+      // 前倾、跪坐小腿后平），脚的世界朝向跟着斜 → 趾/跟扎进地里（fuzz 实测
+      // sole −134mm，target 钳制治不了倾斜）✗。修法：按**上一子步**脚探针的
+      // 最低点解析算踝角修正（探针绕踝转 Δφ 的高度变化 ≈ 前向分量 × Δφ），
+      // 叠加到意图 pitch 上、夹回解剖区间。无状态（每子步重算）→ 确定性 ✓；
+      // 探针 1 子步滞后 → 与接触约束同级的时间尺度，收敛稳定 ✓。
+      {
+        const footId = side === 'Left' ? 'footL' : 'footR'
+        const range = this.probeRanges.get(footId)
+        if (range !== undefined && this.probePositions !== null) {
+          let minY = Infinity
+          let minIdx = -1
+          for (let k = range.start; k < range.start + range.count; k++) {
+            const y = this.probePositions[k * 3 + 1]
+            if (y < minY) { minY = y; minIdx = k }
+          }
+          const dig = this.cfg.groundY - minY
+          // 死区 6mm + 阻尼 0.5 + 单步 8° 上限：探针滞后 1 子步，全额修正会在
+          // 趾/跟之间翻转（limit cycle，2026-11-22 首版实测 6 例不落定）✗；
+          // 阻尼让深度单调衰减 → 收敛 ✓。
+          if (Number.isFinite(minY) && dig > 0.006 && minIdx >= 0) {
+            // 脚轴世界方向 = 小腿世界朝向 ∘ 当前踝角 作用在绑定前向（≈ +z）上
+            const qShank = parentQuat.clone().multiply(ik.shoulderLocal).multiply(ik.elbowLocal)
+            const footFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(
+              qShank.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(joints[aJoint].x, 0, 0, 'XYZ'))),
+            )
+            const anklePos = this.host.boneAt(JOINT_BONES[aJoint])
+            const px = this.probePositions[minIdx * 3] - anklePos.x
+            const py = this.probePositions[minIdx * 3 + 1] - anklePos.y
+            const pz = this.probePositions[minIdx * 3 + 2] - anklePos.z
+            const fore = px * footFwd.x + py * footFwd.y + pz * footFwd.z
+            if (Math.abs(fore) > 0.02) {
+              // Δφ = −扎深 / 前向分量：趾扎（fore>0）→ 背屈（负）；跟扎 → 跖屈（正）
+              const delta = THREE.MathUtils.clamp(-dig / fore * 0.5, -0.14, 0.14)
+              const corrected = THREE.MathUtils.clamp(
+                pitch + (delta * 180) / Math.PI,
+                -JOINT_LIMITS.ankleDorsiflexMaxDeg,
+                JOINT_LIMITS.anklePlantarMaxDeg,
+              )
+              joints[aJoint] = { x: (corrected * Math.PI) / 180, y: 0, z: 0 }
+            }
+          }
+        }
+      }
     }
 
     // 脊柱：头部目标 → 胸口朝向（按比例分配到 spine / chest / neck）
@@ -1520,6 +1653,100 @@ export class PoseSolver {
       this.probeOffsets.set(id, offsets)
     }
   }
+
+  /**
+   * 链节目标投影（Phase 3a）：按链节采样点的穿透量**移动末端 goal**。
+   *
+   * 为什么修 goal 而不是修关节角：IK 每子步从 goal 全量重解关节，角度层修正
+   * 下一子步就被覆盖（2026-11-22 实测 240 次修正零净效果）—— goal 是求解器的
+   * 唯一持久通道（armShrunk / sweep 同模式）✓。
+   *
+   * 采样：上臂中点/肘/前臂中点+3/4（→ 手 goal）、大腿中点/膝/小腿中点（→ 脚 goal）。
+   * 穿透时把 goal 沿外向挪 min(5cm, 穿深)：链被身体挡住时手/脚沿面滑到能停的地方，
+   * 「跨中线够物」的 goal 本体已贴体表、前臂斜切躯干的场景由此收拢 ✓。
+   * 骨位 1 子步滞后 → 确定性 ✓；「改善即收」（每子步按当前穿透重算）→ 收敛 ✓。
+   *
+   * 豁免：手臂链不查**同侧**腿（手搭大腿是合法接触）；腿链不查**自己**
+   * （大腿/小腿邻接）。躯干、头、对侧肢体照常挡路 ✓。
+   */
+  private projectChainGoals(): void {
+    const cloud = this.host.cloud()
+
+    const MAX_OFFSET = 0.15
+    const shiftOf = (
+      samples: THREE.Vector3[],
+      exclude: (part: string) => boolean,
+      goalId: EndEffectorId,
+    ): void => {
+      if (this.particles.get(goalId) === undefined) return
+      let deepest = Infinity
+      let outward: THREE.Vector3 | null = null
+      for (const s of samples) {
+        const hit = cloud.deepest(s, exclude)
+        if (hit !== null && hit.gap < deepest) { deepest = hit.gap; outward = hit.outward }
+      }
+      this.chainCorrectionCount++
+      const cur = this.chainOffsets.get(goalId) ?? new THREE.Vector3()
+      if (outward === null || deepest >= -0.006) {
+        // 链已清空：偏移衰减（让手/脚回到意图附近；完全清零会来回跳，留残余）
+        if (cur.lengthSq() > 1e-10) {
+          cur.multiplyScalar(0.85)
+          if (cur.length() < 0.004) cur.set(0, 0, 0)
+          this.chainOffsets.set(goalId, cur)
+        }
+        return
+      }
+      // 穿透：偏移沿外向累积（单步 ≤3cm、总量 ≤15cm）
+      const step = Math.min(0.03, -deepest)
+      cur.addScaledVector(outward, step)
+      if (cur.length() > MAX_OFFSET) cur.setLength(MAX_OFFSET)
+      this.chainOffsets.set(goalId, cur)
+    }
+
+    const armSelfLeg = (side: 'Left' | 'Right'): (part: string) => boolean => {
+      const prefix = side === 'Left' ? 'left' : 'right'
+      return (part: string): boolean => part.startsWith(prefix) && (part.includes('Thigh') || part.includes('Shin'))
+    }
+    const legSelf = (side: 'Left' | 'Right'): (part: string) => boolean => {
+      const prefix = side === 'Left' ? 'left' : 'right'
+      return (part: string): boolean => part.startsWith(prefix)
+    }
+
+    for (const side of ['Left', 'Right'] as const) {
+      // 手臂链 → 手 goal
+      {
+        const shoulderPos = this.host.boneAt(JOINT_BONES[side === 'Left' ? 'shoulderL' : 'shoulderR'])
+        const elbowPos = this.host.boneAt(JOINT_BONES[side === 'Left' ? 'elbowL' : 'elbowR'])
+        const wristPos = this.host.boneAt(JOINT_BONES[side === 'Left' ? 'wristL' : 'wristR'])
+        shiftOf(
+          [
+            shoulderPos.clone().add(elbowPos).multiplyScalar(0.5),
+            elbowPos,
+            elbowPos.clone().add(wristPos).multiplyScalar(0.5),
+            elbowPos.clone().lerp(wristPos, 0.75),
+          ],
+          armSelfLeg(side),
+          side === 'Left' ? 'handL' : 'handR',
+        )
+      }
+      // 腿链 → 脚 goal
+      {
+        const hipPos = this.host.boneAt(JOINT_BONES[side === 'Left' ? 'hipL' : 'hipR'])
+        const kneePos = this.host.boneAt(JOINT_BONES[side === 'Left' ? 'kneeL' : 'kneeR'])
+        const anklePos = this.host.boneAt(JOINT_BONES[side === 'Left' ? 'ankleL' : 'ankleR'])
+        shiftOf(
+          [
+            hipPos.clone().add(kneePos).multiplyScalar(0.5),
+            kneePos,
+            kneePos.clone().add(anklePos).multiplyScalar(0.5),
+          ],
+          legSelf(side),
+          side === 'Left' ? 'footL' : 'footR',
+        )
+      }
+    }
+  }
+
 }
 
 /** settle() 的返回：关节表 + 是否落定。 */

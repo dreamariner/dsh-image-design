@@ -137,6 +137,8 @@ export function morphedFixture(fx: RigFixture, params: PreciseBodyParams): RigFi
 /** 一个 fuzz 用例的审计结果。 */
 export interface FuzzResult {
   id: string
+  /** 用例的目标（调试复现用）。 */
+  targets: PoseTargets
   /** 是否落定（false = 撞到子步上限；姿势仍被审计）。 */
   settled: boolean
   /** 手臂 vs 躯干/腿 的最大穿深（真网格口径）。 */
@@ -247,6 +249,7 @@ export function runFuzzCase(
   }
   return {
     id,
+    targets,
     settled,
     armPen,
     legPen: leg.maxPen,

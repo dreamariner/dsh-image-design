@@ -22,9 +22,9 @@
 // 死区与触发门槛按角向剖面的残余偏差（~±5mm）设置（见 solver.ts）。
 
 import * as THREE from 'three'
-import { EllipsoidSegment, measureRadialProfile, type RadialProfile } from './contact.ts'
+import { EllipsoidSegment, measureRadialProfile, measureSegmentRadii, type RadialProfile } from './contact.ts'
 
-/** 体段定义：顶点按主导骨归属，轴 = a→b 骨（纯解剖事实，无调优数字）。 */
+/** 体段定义：轴 = a→b 骨（纯解剖事实，无调优数字）。 */
 export interface CloudPartDef {
   name: string
   bones: string[]
@@ -34,6 +34,18 @@ export interface CloudPartDef {
   /** 只收 t ∈ [tLo, tHi] 的顶点（小腿收到 0.9：踝以下归脚管）。 */
   tLo?: number
   tHi?: number
+  /** 轴 a 端向下延伸（轴长倍数）：躯干比 hips 骨低 ~11cm，段必须盖住骨盆。 */
+  axisExtendLo?: number
+  /**
+   * 躯干段模式：顶点按「轴向带 + 躯干骨集」收，不按主导骨。
+   *
+   * 为什么必须有：下腹（y 0.4~0.6）的顶点主导骨是 spine/spine1，落在 hips→spine
+   * 段的轴向带里，但按主导骨收顶点时它既不进 torsoLower（主导骨不是 hips）、
+   * 也不进 torsoMid（轴向带在 spine→spine2 之上）→ **下腹在碰撞云里不存在**，
+   * 深蹲大腿盘进肚子检测不到（2026-11-22 fuzz case-23 实测 53.8mm 假阴性）✗。
+   * 躯干段改按轴向带收（radialCap 内、躯干骨集过滤），下腹回到 torsoLower ✓。
+   */
+  torso?: boolean
 }
 
 export interface BodyCloudInput {
@@ -55,8 +67,19 @@ const PROFILE_PERCENTILE = 0.95
 /** 小腿的轴向终点（踝以下归脚管，与旧口径一致）。 */
 const SHIN_T_HI = 0.9
 
+/** 躯干骨集：躯干段的顶点过滤用（四肢骨一律不进躯干段 ✓）。 */
+const TORSO_BONE_SET = new Set([
+  'mixamorigHips', 'mixamorigSpine', 'mixamorigSpine1', 'mixamorigSpine2', 'mixamorigSpine3',
+  'mixamorigNeck', 'mixamorigLeftShoulder', 'mixamorigRightShoulder',
+])
+
+/** 躯干段的径向收集上限（米）：躯干截面最深 ~0.25，四肢骨被骨集过滤挡住。 */
+const TORSO_RADIAL_CAP = 0.4
+/** 肢体段的径向收集上限（米）：大腿带臀瓣 ~0.2。 */
+const LIMB_RADIAL_CAP = 0.25
+
 export class BodyCloud {
-  private readonly segs: EllipsoidSegment[] = []
+  readonly segs: EllipsoidSegment[] = []
   private readonly specOf = new Map<EllipsoidSegment, CloudPartDef>()
   private readonly partNames: string[] = []
   private readonly input: BodyCloudInput
@@ -73,33 +96,63 @@ export class BodyCloud {
     this.specOf.clear()
     this.partNames.length = 0
     for (const def of input.defs) {
-      // 收集该段的强权重顶点（含轴向过滤）
+      // 收集该段的强权重顶点：轴向带 + 径向上限 + 骨集过滤。
+      // 肢体段按主导骨（左右腿分开靠骨集 ✓）；躯干段按躯干骨集（下腹归 spine 骨，
+      // 按主导骨收会漏掉整个下腹，见 CloudPartDef.torso 的注释）✓。
       const verts: number[] = []
       const boneSet = new Set(def.bones)
-      const a = input.bindBoneAt(def.aBone)
-      const b = input.bindBoneAt(def.bBone)
+      const aRaw = input.bindBoneAt(def.aBone)
+      const bRaw = input.bindBoneAt(def.bBone)
+      const axisRaw = new THREE.Vector3().subVectors(bRaw, aRaw)
+      const axisLenRaw = axisRaw.length()
+      if (axisLenRaw < 1e-6) continue
+      // a 端延伸（躯干要盖住髋下的骨盆）：延伸后 a 是段的物理端点
+      const extLo = def.axisExtendLo ?? 0
+      const a = extLo > 0 ? aRaw.clone().addScaledVector(axisRaw, -extLo) : aRaw.clone()
+      const b = bRaw.clone()
       const axis = new THREE.Vector3().subVectors(b, a)
       const axisLen = axis.length()
-      if (axisLen < 1e-6) continue
       axis.divideScalar(axisLen)
       const tLo = def.tLo ?? 0
       const tHi = def.tHi ?? 1
+      const radialCap = def.torso === true ? TORSO_RADIAL_CAP : LIMB_RADIAL_CAP
+      // ⚠ 不做 dominantWeight ≥ 0.5 过滤：人偶权重很软（躯干顶点常见 0.3~0.45），
+      //   过滤会把整个躯干顶点集滤空、剖面塌成细棍（2026-11-22 实测下腹半径
+      //   52mm vs 真值 130mm）。退化混合顶点由轴向带（tLo 下界挡原点杂点）+
+      //   径向上限 + 骨集过滤三道闸兜住 ✓（权重过滤只用于末端探针，见 host.ts）。
       for (let i = 0; i < input.vertexCount; i++) {
-        if (!boneSet.has(input.boneOf(i))) continue
-        if (input.weightOf(i) < 0.5) continue
-        const t = new THREE.Vector3(
+        const bone = input.boneOf(i)
+        if (def.torso === true) {
+          if (!TORSO_BONE_SET.has(bone)) continue
+        } else {
+          if (!boneSet.has(bone)) continue
+        }
+        const rel = new THREE.Vector3(
           input.bindPositions[i * 3], input.bindPositions[i * 3 + 1], input.bindPositions[i * 3 + 2],
-        ).sub(a).dot(axis) / axisLen
+        ).sub(a)
+        const t = rel.dot(axis) / axisLen
         if (t < tLo || t > tHi) continue
+        const radial = rel.addScaledVector(axis, -rel.dot(axis)).length()
+        if (radial > radialCap) continue
         verts.push(i)
       }
       if (verts.length === 0) continue
-      const radial: RadialProfile = measureRadialProfile(
+      const radialRaw: RadialProfile = measureRadialProfile(
         input.bindPositions, verts, a, b, tLo, tHi, input.boneQuat(def.aBone),
-        8, 16, PROFILE_PERCENTILE,
+        def.torso === true ? 12 : 8, 16, PROFILE_PERCENTILE,
       )
+      // 端帽半径用**实测**值（占位 0.05 会让段外查询把骨盆判成体外）
+      const radii = measureSegmentRadii(input.bindPositions, verts, a, b, tLo, tHi, 0.92, input.boneQuat(def.aBone))
+      // ⚠ 剖面参数重映射：剖面表按轴向带 [tLo, tHi] 归一化（0 ↔ tLo，1 ↔ tHi），
+      //   而段查询传的几何 t 是 [0,1]（0 ↔ a 骨，1 ↔ b 骨）。带 ≠ [0,1] 时
+      //   （torsoLower 的 tLo=−0.7、大腿拆半的 [0.5,1]）必须重映射，否则读到
+      //   错位的半径表（2026-11-22 实测：下腹半径 52mm vs 真值 130mm、大腿
+      //   中段 92mm vs 真值 55mm，全是错位读数）✗。旧 host.ts 的 segments()
+      //   有同款 remap，重写时丢了 ✓。
+      const remap = (tGeo: number): number => (tGeo - tLo) / (tHi - tLo)
+      const radial: RadialProfile = { at: (tf, ang) => radialRaw.at(remap(tf), ang) }
       const seg = new EllipsoidSegment(
-        def.name, input.boneAt(def.aBone), this.endpointOf(def), 0.05, 0.05,
+        def.name, this.runtimeA(def), this.endpointOf(def), radii.radiusU, radii.radiusV,
         input.boneQuat(def.aBone), undefined, radial,
       )
       this.segs.push(seg)
@@ -116,6 +169,15 @@ export class BodyCloud {
     return this.input.boneAt(def.aBone).clone().lerp(full, tHi)
   }
 
+  /** 段的起点（含 axisExtendLo 延伸：躯干盖住髋下骨盆）。 */
+  private runtimeA(def: CloudPartDef): THREE.Vector3 {
+    const aRaw = this.input.boneAt(def.aBone)
+    const extLo = def.axisExtendLo ?? 0
+    if (extLo <= 0) return aRaw
+    const bRaw = this.input.boneAt(def.bBone)
+    return aRaw.clone().addScaledVector(new THREE.Vector3().subVectors(aRaw, bRaw).normalize(), extLo * aRaw.distanceTo(bRaw))
+  }
+
   /**
    * 跟随当前姿势：段端点/截面基从**当前骨位**取（骨是刚体，跟随零蒙皮开销 ✓）。
    * 必须在每个求解子步的 IK 之后调用（骨位更新后、碰撞查询前）。
@@ -123,7 +185,7 @@ export class BodyCloud {
   refresh(): void {
     for (const seg of this.segs) {
       const def = this.specOf.get(seg)!
-      seg.setEndpoints(this.input.boneAt(def.aBone), this.endpointOf(def), this.input.boneQuat(def.aBone))
+      seg.setEndpoints(this.runtimeA(def), this.endpointOf(def), this.input.boneQuat(def.aBone))
     }
   }
 

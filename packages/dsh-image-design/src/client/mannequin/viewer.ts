@@ -328,6 +328,14 @@ export function createViewer(
       },
     }
     correctiveData = bakeCorrective(input, KNEE_CORRECTIVE_SPECS)
+    // ⚠ 运行时矫正叠加暂禁用（2026-11-22 实机验收实测）：叠加后坐姿出现尖刺状
+    //   几何炸裂、切回 A-pose 也不消退；禁用后坐姿/求解全部正常。测试夹具路径
+    //   是绿的（pose-collapse 全角度 ≥0.97），说明烘焙数学没错，是**运行时接线**
+    //   有口径差（嫌疑：烘焙的蒙皮矩阵链与实机 SkinnedMesh 的 bindMatrix /
+    //   holder 世界链不同构）。修好前渲染走裸 LBS（膝盖塌缩回旧观感），门禁层
+    //   的矫正数学仍是验证过的（tests/pose-collapse.spec.ts）。复开条件：运行时
+    //   路径的烘焙对拍测试（夹具 vs viewer 同网格同权重逐位一致）先立起来。
+    correctiveData = null
     restorePoseAfterBake(bindHipsPos)
     applyCorrectiveOverlay(currentPose)
   }

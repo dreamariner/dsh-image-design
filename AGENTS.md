@@ -358,6 +358,17 @@ pnpm dsh:stop       # 优雅停止（inspector 自动应答退出；兜底属主
 pnpm dsh:probe      # 连实例验证本插件装载且 active（pluginInventory/list）
 ```
 
+- **素体求解器纪律（issue 009，2026-11-22）**：
+  ① 碰撞只用 BodyCloud（sphere-cloud.ts，网格自动导出），禁止手写代理规格表
+  （双源漂移事故的根，代理口径补丁已删）；② 解剖限位（anatomy.ts）只夹角度
+  不改方向，方向语义必须经预设表标定后才可作半球分类（本骨架 rest 朝向非
+  单位阵，肘的摆向横跨 180°，铰链半球分类必误判）；③ swing-twist 重组必须用
+  分解产物（out·qTwist⁻¹·qTwist 构造上恒等输入，twist 夹取会静默失效）；
+  ④ 求解器的持久通道是 goal（关节角每子步被 IK 重解，角度层修正零净效果）；
+  ⑤ 外部盒的支撑语义（rootDrop）落差必须从**解出来的坐姿**量（站立姿态量到
+  的是裆部，坐下随大腿前折上移）；⑥ 矫正层（corrective.ts）只管渲染体积，
+  碰撞口径不动（云偏保守，反向失真不会发生）。
+
 ## 红线
 
 - **lib 不入库**：构建产物不进 git。gitignore 已按布局锚定（single = `/lib/`，workspace = `packages/*/lib/`）；勿改回裸 `lib/`，那会任意深度匹配误伤 `scripts/lib/` 共享模块，clone 出来的仓 build 直接挂。

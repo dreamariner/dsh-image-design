@@ -16,7 +16,7 @@
 // 参考图归档仍可逐字节复现。
 
 import * as THREE from 'three'
-import { JOINT_NAMES } from './body.ts'
+import { BONE, JOINT_NAMES } from './body.ts'
 import { JOINT_BONES, JOINT_CHILD, type RigBinding } from './rig.ts'
 import type { JointRotations } from './poses.ts'
 import {
@@ -26,6 +26,7 @@ import {
 import type { EllipsoidSegment } from './contact.ts'
 import type { BodyCloud } from './sphere-cloud.ts'
 import { ANATOMY_LIMITS, clampJointAnatomy, jointComfort } from './anatomy.ts'
+import { boxDistance, boxFootprintContains, boxPushOut, convexHullXZ, pointInHullXZ, type ExternalBox } from './external.ts'
 
 export type EndEffectorId = 'handL' | 'handR' | 'footL' | 'footR'
 
@@ -309,6 +310,7 @@ interface Particle {
 const tmpA = new THREE.Vector3()
 const tmpB = new THREE.Vector3()
 const tmpC = new THREE.Vector3()
+const tmpD = new THREE.Vector3()
 /** 未投影过目标的哨兵（新粒子的 goal 是哨兵，首轮必定重投影）。 */
 const ZERO_GOAL = new THREE.Vector3(1e9, 1e9, 1e9)
 
@@ -421,6 +423,16 @@ export class PoseSolver {
     Right: new THREE.Vector3(-0.25, -0.15, -1).normalize(),
   }
 
+  /**
+   * 外部碰撞体（issue 009 Phase 3b）：场景静态碰撞面（椅子座面/桌面/墙）。
+   *
+   * 三处参与求解：① 根位支撑（rootForPose：有 rootDrop 的盒托住髋骨）；
+   * ② 末端探针接触（applyContacts：探针陷入盒内沿盒面外推）；
+   * ③ 末端目标投影（refreshGoals：目标点在盒内推到盒面上）。
+   * 链节采样投影暂不含盒（chain projection 只管身体云）。
+   */
+  externalColliders: ExternalBox[] = []
+
   constructor(host: SolverHost, config: Partial<SolverConfig> = {}) {
     this.host = host
     this.cfg = { ...DEFAULT_SOLVER_CONFIG, ...config }
@@ -504,7 +516,7 @@ export class PoseSolver {
         p.prev.copy(p.goal)
         p.vel.set(0, 0, 0)
       }
-      this.host.applyPose(this.currentJoints, this.targets.root, [])
+      this.host.applyPose(this.currentJoints, this.rootForPose(), [])
       // 身体尺寸要在绑定姿态下量（量完目标点要按尺寸重算一次）
       this.computeMetrics()
       for (const [id, p] of this.particles) {
@@ -597,7 +609,7 @@ export class PoseSolver {
    */
   private computeMetrics(): void {
     if (this.metricsReady) return
-    const root = this.targets.root
+    const root = this.rootForPose()
     const zero = this.zeroJoints()
     for (const side of ['Left', 'Right'] as const) {
       const m = this.host.handMetrics(side)
@@ -619,6 +631,29 @@ export class PoseSolver {
   /** 当前关节表（表现层输出）。 */
   joints(): JointRotations {
     return this.currentJoints
+  }
+
+  /**
+   * 支撑夹取后的有效根位：外部盒（rootDrop 语义）托住髋骨。
+   *
+   * 坐姿接触发生在**皮肤**（臀最低点），髋骨悬在座面上方 rootDrop（臀落差，
+   * 宿主量网格得出）—— 所以 root 的下限 = 盒顶 + rootDrop，不是盒顶本身。
+   * 根是运动学的（跟随意图），支撑夹取在这里做成硬约束：意图把骨盆放进座面
+   * 也托出来（stand 拖到椅子上不穿座 ✓）。
+   */
+  private rootForPose(): Vec3 {
+    const root = this.targets.root
+    if (this.externalColliders.length === 0) return root
+    const out: Vec3 = { x: root.x, y: root.y, z: root.z }
+    const p = tmpA.set(root.x, root.y, root.z)
+    for (const box of this.externalColliders) {
+      if (box.rootDrop === undefined) continue
+      // 根的 xz 落在盒脚印内（外扩 6cm 容臀缘悬出）才支撑
+      if (!boxFootprintContains(p, box, 0.06)) continue
+      const floor = box.center.y + box.halfExtents.y + box.rootDrop
+      if (out.y < floor) out.y = floor
+    }
+    return out
   }
 
   /** 调试：身体尺寸（手：腕→掌心沿手轴距离、掌厚；脚：踝高）。 */
@@ -856,6 +891,16 @@ export class PoseSolver {
           if (!anchored) this.projectOutOfBody(goal, id, projForward, projNormal)
         }
         if (!isHand) this.projectFootGoal(side, goal)
+        // 外部盒目标投影（Phase 3b）：目标点在盒内推到盒面上（留 4mm）。
+        // 锚点目标也投影：锚点贴的体段若被盒托住（坐姿大腿在座面上方），
+        // 锚点本身不会进盒；拖拽目标进盒必须推出（手搁到桌面上 ✓）。
+        for (const box of this.externalColliders) {
+          const d = boxDistance(goal, box)
+          if (d < 0.004) {
+            const mtv = boxPushOut(goal, box, 0.004)
+            goal.add(mtv)
+          }
+        }
         // 链节投影持久偏移（在投影**之后**叠加：偏移方向朝体外，不会被投影抵消）
         const off = this.chainOffsets.get(id)
         if (off !== undefined && off.lengthSq() > 1e-12) goal.add(off)
@@ -1171,7 +1216,7 @@ export class PoseSolver {
     const probes = this.host.effectorProbes(id)
     if (probes.length === 0) return [new THREE.Vector3()]
     // 绑定姿态下量一次（零关节表）：手形状近似刚体，偏移与姿势无关 ✓
-    const posed = this.host.applyPose(this.zeroJoints(), this.targets.root, probes)
+    const posed = this.host.applyPose(this.zeroJoints(), this.rootForPose(), probes)
     const side = id === 'handL' || id === 'footL' ? 'Left' : 'Right'
     const isHand = id === 'handL' || id === 'handR'
     const wrist = this.host.boneAt(`mixamorig${side}${isHand ? 'Hand' : 'Foot'}`)
@@ -1246,7 +1291,7 @@ export class PoseSolver {
     const side = id === 'handL' ? 'Left' : 'Right'
     const rest = this.restFrames[side]
     const probes = this.host.effectorVolumeVerts(id)
-    const posed = this.host.applyPose(this.zeroJoints(), this.targets.root, probes)
+    const posed = this.host.applyPose(this.zeroJoints(), this.rootForPose(), probes)
     const wrist = this.host.boneAt(`mixamorig${side}Hand`)
     const all: THREE.Vector3[] = []
     for (let k = 0; k < probes.length; k++) {
@@ -1403,6 +1448,17 @@ export class PoseSolver {
         if (Number.isFinite(minY) && minY < this.cfg.groundY) {
           p.pos.y += this.cfg.groundY - minY
           if (p.vel.y < 0) p.vel.y = 0
+        }
+      }
+      // 外部盒接触（Phase 3b）：探针陷入盒内沿盒面外推（最小平移 + 2mm 贴面
+      // 余量，与身体接触同款死区 −4mm 触发）。外部盒是静态的，不用 Schmitt
+      // 迟滞（身体云的 ±5mm 死区是角向剖面残余偏差，盒没有）✓。
+      for (const box of this.externalColliders) {
+        for (let k = range.start; k < range.start + range.count; k++) {
+          const wpBox = tmpD.set(positions[k * 3], positions[k * 3 + 1], positions[k * 3 + 2])
+          const d = boxDistance(wpBox, box)
+          if (d >= -0.004) continue
+          p.pos.add(boxPushOut(wpBox, box, 0.002))
         }
       }
     }
@@ -1635,7 +1691,7 @@ export class PoseSolver {
       this.probeRanges.set(id, { start: allProbes.length, count: idxs.length })
       allProbes.push(...idxs)
     }
-    this.probePositions = this.host.applyPose(joints, this.targets.root, allProbes)
+    this.probePositions = this.host.applyPose(joints, this.rootForPose(), allProbes)
     // 碰撞云跟随当前骨位（段端点/截面基从骨取，零蒙皮开销 ✓）
     this.host.cloud().refresh()
     // 记录「蒙皮那一刻」探针相对**腕/踝骨**的偏移（体积投影 / 指尖修正用）。
@@ -1715,6 +1771,54 @@ export class PoseSolver {
       out[j] = { swing: c.swingUtil, twist: c.twistUtil }
     }
     return out
+  }
+
+  /**
+   * 质心与支撑多边形（Phase 3b）：质心 xz 落在支撑凸包内 = 平衡。
+   *
+   * 段质量 = 人体测量学占比（Winter 数据），段质心 = 骨对中点（骨架级近似：
+   * 骨是刚体，段质心跟着骨走，确定性 ✓）。支撑点 = 双脚踝 + 托住髋骨的外部
+   * 盒顶面点。margin = 质心到凸包边的最小有符号距离（米；负 = 失衡超出）。
+   */
+  debugCenterOfMass(): { com: THREE.Vector3; support: THREE.Vector3[]; margin: number } {
+    const at = (name: string) => this.host.boneAt(name)
+    const mid = (a: string, b: string) => at(a).clone().add(at(b)).multiplyScalar(0.5)
+    const sides = [
+      { arm: BONE.armL, fore: BONE.foreArmL, hand: BONE.handL, up: BONE.upLegL, leg: BONE.legL, foot: BONE.footL },
+      { arm: BONE.armR, fore: BONE.foreArmR, hand: BONE.handR, up: BONE.upLegR, leg: BONE.legR, foot: BONE.footR },
+    ]
+    const segs: Array<{ p: THREE.Vector3; m: number }> = [
+      { p: mid(BONE.hips, BONE.spine3), m: 0.467 }, // 躯干
+      { p: mid(BONE.spine3, BONE.head), m: 0.081 }, // 头颈
+    ]
+    for (const s of sides) {
+      segs.push(
+        { p: mid(s.arm, s.fore), m: 0.028 }, // 上臂
+        { p: mid(s.fore, s.hand), m: 0.022 }, // 前臂
+        { p: at(s.hand), m: 0.006 }, // 手
+        { p: mid(s.up, s.leg), m: 0.1 }, // 大腿
+        { p: mid(s.leg, s.foot), m: 0.0465 }, // 小腿
+        { p: at(s.foot), m: 0.0145 }, // 脚
+      )
+    }
+    let total = 0
+    const com = new THREE.Vector3()
+    for (const seg of segs) {
+      com.addScaledVector(seg.p, seg.m)
+      total += seg.m
+    }
+    com.divideScalar(total)
+    // 支撑点：双脚踝（脚掌中心近似）+ 托住髋骨的盒顶面点
+    const support: THREE.Vector3[] = [at(BONE.footL).clone(), at(BONE.footR).clone()]
+    const root = tmpA.set(this.targets.root.x, this.targets.root.y, this.targets.root.z)
+    for (const box of this.externalColliders) {
+      if (box.rootDrop === undefined) continue
+      if (!boxFootprintContains(root, box, 0.06)) continue
+      support.push(new THREE.Vector3(root.x, box.center.y + box.halfExtents.y, root.z))
+    }
+    const hull = convexHullXZ(support)
+    const margin = hull.length >= 3 ? pointInHullXZ(com, hull) : Infinity
+    return { com, support: hull, margin }
   }
 
   /**

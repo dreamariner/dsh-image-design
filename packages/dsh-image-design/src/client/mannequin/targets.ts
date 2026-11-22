@@ -14,6 +14,7 @@
 
 import * as THREE from 'three'
 import { BONE } from './body.ts'
+import type { ExternalBox } from './external.ts'
 import type { PoseTargets, Vec3 } from './solver.ts'
 
 /** 脚底比脚趾骨低多少（m）：脚趾骨埋在脚掌里，地面比它更低。 */
@@ -305,6 +306,41 @@ function kneel(m: BodyMetrics): PoseTargets {
     },
     head: { x: 0, y: hipsY + m.torsoLen * 0.95, z: m.torsoLen * 0.29 },
   }
+}
+
+/**
+ * 椅子座面尺寸（issue 009 Phase 3b）：宽度容臀、深度接住大腿中段。
+ * 换体型自动缩放 ✓。测量（座面落差）与盒子构造都要用它，独立导出。
+ */
+export function chairSeatHalf(m: BodyMetrics): { x: number; z: number } {
+  return { x: Math.max(0.22, m.hipHalf + 0.13), z: Math.max(0.2, m.thighLen * 0.6) }
+}
+
+/**
+ * 椅子座面盒：座面顶 = **坐姿臀部最低点**。
+ *
+ * 关键裁定（2026-11-22 实测两轮）：sit 预设的髋高（小腿长 + 踝高）本来就
+ * 是「臀部落在一个隐式座面上」的高度，root **不需要**抬升。座面落差
+ * （buttDrop = 坐姿臀部最低点相对髋骨的偏移，负值）必须从**解出来的坐姿**
+ * 量：站立姿态量出来的是裆部（−118mm，坐下时裆部随大腿前折上移，不是
+ * 接触点）；用站裆数据放座面会把座面顶抬到髋骨高度、腿吊在半空 ✗。
+ *
+ * rootDrop = 落差的相反数：根位支撑把髋骨托在「座面 + 落差」= sit 髋高 ✓。
+ *
+ * @param m 身体尺寸
+ * @param buttDrop 座面落差（负值：坐姿臀最低点相对髋骨的 y 偏移，由宿主量坐姿网格）
+ */
+export function chairBoxes(m: BodyMetrics, buttDrop: number): ExternalBox[] {
+  const half = chairSeatHalf(m)
+  const sitRootY = m.groundY + m.shinLen + m.ankleHeight
+  const top = sitRootY + buttDrop
+  return [
+    {
+      center: { x: 0, y: top - 0.15, z: half.z * 0.1 },
+      halfExtents: { x: half.x, y: 0.15, z: half.z },
+      rootDrop: -buttDrop,
+    },
+  ]
 }
 
 /** 预设 id → 目标构造函数。 */

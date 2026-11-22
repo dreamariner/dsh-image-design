@@ -237,7 +237,7 @@ function run(m: BodyMetrics): PoseTargets {
   // 腕零折；肘位由 poleHint 定。显式沿肩→手线会跟前臂折出 40°+ 的腕角 ✗
   const armHand = (
     side: 'L' | 'R', sx: number, yDrop: number, z: number,
-    hint: 'back' | 'out' | 'up', forward: Vec3,
+    hint: 'back' | 'backOut' | 'out' | 'up', forward: Vec3,
   ) => {
     const s = side === 'L' ? 1 : -1
     const pos = { x: s * (m.shoulderHalf + sx), y: shY - m.armLen * yDrop, z }
@@ -263,7 +263,7 @@ function run(m: BodyMetrics): PoseTargets {
       //     原值 'back' 让肘掉到线下 → 前臂斜向外 ✗；
       //   · forward = 指尖方向意图：前摆向前、后摆向后下（腕不再用极端欧拉
       //     代偿掌向，实测腕 z 欧拉 2.71 rad ≈ 155°）✓
-      handL: armHand('L', 0.015, 0.55, -m.armLen * 0.45, 'up', { x: 0, y: -0.35, z: -1 }),
+      handL: armHand('L', 0.015, 0.55, -m.armLen * 0.45, 'backOut', { x: 0, y: -0.35, z: -1 }),
       handR: armHand('R', 0.015, 0.46, m.armLen * 0.36, 'back', { x: 0, y: -0.15, z: 1 }),
     },
   }

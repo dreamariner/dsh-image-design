@@ -68,7 +68,7 @@ export interface EndEffectorTarget {
    *  · 'out'：肘朝身体外侧（手搭大腿时用 —— 肘不外撇，前臂会插进肋骨）
    *  · 'up'：肘朝上（手举高时用）
    */
-  poleHint?: 'back' | 'out' | 'up'
+  poleHint?: 'back' | 'backOut' | 'out' | 'up'
 }
 
 /** 目标解析结果：末端（腕/踝）的目标点 + 期望朝向。 */
@@ -301,7 +301,7 @@ interface Particle {
   forward: THREE.Vector3 | null
   normal: THREE.Vector3 | null
   /** 肘的朝向提示。 */
-  poleHint: 'back' | 'out' | 'up'
+  poleHint: 'back' | 'backOut' | 'out' | 'up'
   mass: number
   stiffness: number
   friction: number
@@ -530,7 +530,7 @@ export class PoseSolver {
   }
 
   /** 目标落到粒子：位置变了就清速度（意图跳变不甩尾）。 */
-  private applyGoal(p: Particle, g: ResolvedGoal, reset: boolean, hint?: 'back' | 'out' | 'up'): void {
+  private applyGoal(p: Particle, g: ResolvedGoal, reset: boolean, hint?: 'back' | 'backOut' | 'out' | 'up'): void {
     // 朝向无条件覆盖（含置空）：目标换了形态就该丢掉旧朝向 ✓
     p.forward = g.forward === null ? null : g.forward.clone()
     p.normal = g.normal === null ? null : g.normal.clone()
@@ -735,7 +735,7 @@ export class PoseSolver {
     side: 'Left' | 'Right',
     chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
     target: THREE.Vector3,
-    hint: 'back' | 'out' | 'up',
+    hint: 'back' | 'backOut' | 'out' | 'up',
     align: THREE.Vector3 | null = null,
   ): THREE.Vector3 {
     const lateral = side === 'Left' ? 1 : -1
@@ -978,7 +978,7 @@ export class PoseSolver {
     side: 'Left' | 'Right',
     shoulderPos: THREE.Vector3,
     target: THREE.Vector3,
-    hint: 'back' | 'out' | 'up',
+    hint: 'back' | 'backOut' | 'out' | 'up',
     chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
   ): { target: THREE.Vector3; pole: THREE.Vector3; ik: TwoBoneSolution } | null {
     const dirFull = target.clone().sub(shoulderPos)
@@ -1492,9 +1492,13 @@ export class PoseSolver {
       // 粒子的惯性表现（拖动滞后）由物理层保留，关节走稳定的目标 ✓。
       let target = clampToReach(shoulderPos, p.goal, upperOffset.length(), foreOffset.length(), JOINT_LIMITS.elbowFlexMaxDeg)
       // 肘的朝向：候选里挑一个离躯干/腿最空的（提示只作偏好，不作命令 ✓）
-      // ⚠ 锚定到体段的手另有一条物理规则：**前臂与手掌同向**（腕伸直）✓
-      const anchored = this.targets.effectors[side === 'Left' ? 'handL' : 'handR']?.anchor !== undefined
-      const align = anchored ? p.forward : null
+      // ⚠ 前臂方向对齐（009 实机验收轮）：**显式给了 forward 意图的手**统一吃
+      //   「前臂对齐 forward」评分。原来只对锚定手生效，run 的自由摆臂没有这条
+      //   约束，肘位由候选表的外展分量决定（实测后摆上臂架到肩高、正面看手臂
+      //   外展上抬 ✗）。摆臂的 forward = 指尖方向 = 腕伸直时的前臂方向（005 的
+      //   「前臂与手掌同向」规则对自由摆臂同样成立）✓。无 forward 的目标
+      //   p.forward 为 null → align null → 原评分路径，行为不变 ✓
+      const align = p.forward ?? null
       let pole = this.chooseArmPole(side, chain, target, p.poleHint, align)
       let ik: TwoBoneSolution = solveTwoBone(chain, target, pole)
       // 手臂要穿过身体时把目标收回来 / 拐到同侧：真实的手臂会「撞到胸口就滑不动」✓

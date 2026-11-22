@@ -9,11 +9,11 @@
     "build": "pnpm -r build",
     "dev": "pnpm -r --parallel dev",
     "profile:add": "node scripts/profile-add.mjs",
-    "dsh:start": "node scripts/dsh-ctl.mjs start",
-    "dsh:restart": "node scripts/dsh-ctl.mjs restart",
-    "dsh:stop": "node scripts/dsh-ctl.mjs stop",
-    "dsh:status": "node scripts/dsh-ctl.mjs status",
-    "dsh:probe": "node scripts/dsh-ctl.mjs probe",
+    "dsh:start": "dsh-ctl start",
+    "dsh:restart": "dsh-ctl restart",
+    "dsh:stop": "dsh-ctl stop",
+    "dsh:status": "dsh-ctl status",
+    "dsh:probe": "dsh-ctl probe",
     "dev:hmr": "node scripts/dev-hmr.mjs",
     "prepare": "pnpm -r build",
     "preinstall": "node scripts/ensure-protocol.mjs",
@@ -24,6 +24,7 @@
   "devDependencies": {
     "@types/node": "^24",
     "typescript": "^5.9",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "@dreamariner/dsh-ctl": "link:../create-dsh-plugin/packages/dsh-ctl"
   }
 }

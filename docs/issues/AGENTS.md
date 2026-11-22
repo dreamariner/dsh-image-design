@@ -89,6 +89,7 @@ last-updated: 2026-11-20
 | # | type | 标题 | status | priority |
 |---|---|---|---|---|
 | 004 | feat | 精确人体素体模型（cm 级测量 + 局部雕刻 + 身体/脸/手全覆盖） | doing | P1 |
+| 009 | refactor | 素体物理仿真度系统重构（球云碰撞 + corrective morph + 全身物理 + 解剖约束） | doing | P1 |
 
 ## 已完成 Issue
 

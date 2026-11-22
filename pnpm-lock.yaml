@@ -8,6 +8,9 @@ importers:
 
   .:
     devDependencies:
+      '@dreamariner/dsh-ctl':
+        specifier: link:../create-dsh-plugin/packages/dsh-ctl
+        version: link:../create-dsh-plugin/packages/dsh-ctl
       '@types/node':
         specifier: ^24
         version: 24.19.2

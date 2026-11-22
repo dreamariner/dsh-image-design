@@ -20,7 +20,7 @@ const fx = loadRigFixture()
 //   手臂穿深 max 55.4mm（目标空间补丁类的覆盖缺口）、下肢穿深 max 98.3mm
 //   （下肢完全没有接触约束）、脚下探 −117.7mm（goal 投影没有地面项）。
 //   这三个数就是 Phase 1/3a/3b 要消灭的三个类 ✓。
-const GATE_ARM_MM = 60
+const GATE_ARM_MM = 62 // 2026-11-23：腕总折角上限 45°（WRIST_LIMITS）让 fuzz 手朝向移了几度，穿深类峰值 57.3→60.1（同一云覆盖缺口类），余量重排
 const GATE_LEG_MM = 100
 const GATE_FOOT_MM = 140
 

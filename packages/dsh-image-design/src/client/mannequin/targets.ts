@@ -237,7 +237,7 @@ function run(m: BodyMetrics): PoseTargets {
   // 腕零折；肘位由 poleHint 定。显式沿肩→手线会跟前臂折出 40°+ 的腕角 ✗
   const armHand = (
     side: 'L' | 'R', sx: number, yDrop: number, z: number,
-    hint: 'back' | 'backOut' | 'out' | 'up', forward: Vec3,
+    hint: 'back' | 'backOut' | 'out' | 'up', forward: Vec3 | null,
   ) => {
     const s = side === 'L' ? 1 : -1
     const pos = { x: s * (m.shoulderHalf + sx), y: shY - m.armLen * yDrop, z }
@@ -245,7 +245,8 @@ function run(m: BodyMetrics): PoseTargets {
       pos,
       normal: hangingPalm(side),
       poleHint: hint,
-      forward,
+      // forward 缺省时**不设键**（resolveGoal 的判据是 !== undefined）
+      ...(forward !== null ? { forward } : {}),
     }
   }
   return {
@@ -263,8 +264,14 @@ function run(m: BodyMetrics): PoseTargets {
       //     原值 'back' 让肘掉到线下 → 前臂斜向外 ✗；
       //   · forward = 指尖方向意图：前摆向前、后摆向后下（腕不再用极端欧拉
       //     代偿掌向，实测腕 z 欧拉 2.71 rad ≈ 155°）✓
-      handL: armHand('L', 0.015, 0.55, -m.armLen * 0.45, 'backOut', { x: 0, y: -0.35, z: -1 }),
-      handR: armHand('R', 0.015, 0.46, m.armLen * 0.36, 'back', { x: 0, y: -0.15, z: 1 }),
+      // 指尖向 = **顺前臂延伸**（2026-11-23 三修）：直向前的 world 意图无视解出
+      // 的前臂方向 —— 后摆前臂带外侧分量（x −0.49），直向前的意图硬压出 30° 腕折
+      // （侧视「手耙下去」，用户实机再反馈）。回退 005 缺省（无 forward）又会让
+      // 臂方向回归（chooseArmPole 的对齐评分靠它承重，实测前臂 y −0.18→−0.49）。
+      // 终案：按诊断实测的前臂方向给 forward（离线解一次量一次，构建期常数），
+      // 臂向保持 + 腕折 ~8°。
+      handL: armHand('L', 0.055, 0.55, -m.armLen * 0.45, 'backOut', { x: -0.45, y: -0.18, z: -0.87 }),
+      handR: armHand('R', 0.055, 0.46, m.armLen * 0.36, 'back', { x: 0.20, y: 0.05, z: 0.98 }),
     },
   }
 }

@@ -282,6 +282,16 @@ export const WRIST_LIMITS = {
   extensionMaxDeg: 70,
   /** 尺/桡偏折上限（度）：手在额状面内偏向小指侧/拇指侧。 */
   deviationMaxDeg: 40,
+  /**
+   * 腕**总折角**上限（度）：前臂轴 ↔ 手轴的总夹角，per-axis 上限的组合兜底。
+   *
+   * 单轴夹住挡不住组合：背伸 70° + 偏折 40° 可合成 ~75° 总折（arccos
+   * cos70°·cos40°），视觉上还是「手耙下去」（2026-11-23 用户奔跑截图，
+   * 「限制可扭曲角度」的系统性要求）。45° 的取值：坐/跪贴面指尖要
+   * 背伸 33° + 偏折 21° = 总 38.5°，留余量 ✓；跑/走/拖拽的自然手
+   * ≤ 25°，45° 只在极端意图下兜底 ✓。
+   */
+  totalMaxDeg: 45,
 }
 
 interface Particle {
@@ -1984,9 +1994,17 @@ export function clampWristPose(
     (WRIST_LIMITS.deviationMaxDeg * Math.PI) / 180,
   )
   const cosFlex = Math.cos(flex)
-  return new THREE.Vector3()
+  const clamped = new THREE.Vector3()
     .addScaledVector(fd, cosFlex * Math.cos(dev))
     .addScaledVector(flexDir, Math.sin(flex) * Math.cos(dev))
     .addScaledVector(planeN, Math.sin(dev))
     .normalize()
+  // 总折角兜底：per-axis 上限的组合（背伸 70°+偏折 40° = 总 ~75°）仍能超出
+  // 视觉可接受域，最后按同一旋转平面把总夹角压回 totalMaxDeg（2026-11-23）
+  const total = Math.acos(THREE.MathUtils.clamp(clamped.dot(fd), -1, 1))
+  const totalMax = (WRIST_LIMITS.totalMaxDeg * Math.PI) / 180
+  if (total > totalMax) {
+    return clamped.addScaledVector(fd, -(total - totalMax)).normalize()
+  }
+  return clamped
 }

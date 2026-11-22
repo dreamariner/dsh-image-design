@@ -1157,6 +1157,11 @@ export class PoseSolver {
     forward: THREE.Vector3,
     normal: THREE.Vector3,
     id: EndEffectorId,
+    /** 指尖避让的腕偏转上限（弧度）：锚定手 1.22 = 背伸解剖极限（指尖顺面滑需要）；
+     *  自由手 0.45 = 26°。原来自由手也用解剖极限当工作上限，手垂在臀后指尖探针
+     *  扎进身体时腕被旋到 40~70° = 用户实机截图的「爪形手」（009 验收轮）；
+     *  自由手残余的碰撞交给接触约束**推手**，不折腕 ✓ */
+    maxTheta = 1.22,
   ): THREE.Vector3 {
     const cloud = this.host.cloud()
     const offsets = this.orientedOffsets(id, forward, normal)
@@ -1193,7 +1198,8 @@ export class PoseSolver {
     const out = forward.clone()
     const rotated = new THREE.Vector3()
     // 「改善即收」：转一个小角度只要让指尖深度**变浅**就接受。
-    for (const theta of [0.2, 0.4, 0.7, 1.0, 1.22]) {
+    // ⚠ 上限被调用方裁剪：自由手 26° 封顶（见 maxTheta 注），锚定手全量 70°。
+    for (const theta of [0.2, 0.4, 0.7, 1.0, 1.22].filter((t) => t <= maxTheta)) {
       out.copy(forward).applyAxisAngle(axis, theta)
       // 手是刚体：手指偏移向量跟着手系一起转（绕同一轴、同一角）
       rotated.copy(offset0).applyAxisAngle(axis, theta)
@@ -1586,7 +1592,11 @@ export class PoseSolver {
       // 修法：把指尖点查一遍碰撞，戳进去就把 forward 沿「朝外」方向旋出（腕背伸，
       // 真实的手按在面上时指尖是顺着面滑的）。总偏角封顶 70°（腕背伸的解剖极限），
       // 残余的穿深由接触约束兜住（比腕折 90° 好看）。
-      const fingersOut = this.keepFingersOut(target, flexClamped, normal, side === 'Left' ? 'handL' : 'handR')
+      const handId = side === 'Left' ? 'handL' : 'handR'
+      const anchored = this.targets.effectors[handId]?.anchor !== undefined
+      // 指尖避让上限：锚定手 70°（贴面指尖顺面滑）；自由手 26° 封顶（爪形手修复，
+      // 残余碰撞由接触约束推手，不折腕 ✓）
+      const fingersOut = this.keepFingersOut(target, flexClamped, normal, handId, anchored ? 1.22 : 0.45)
       // keepFingersOut 的旋出再夹一次腕屈（2026-11-19 实测 run 右腕 44° > 上限：
       // 旋出方向未必顺着眼前的屈曲面，叠加后能越过 40° 上限 → 视觉上又是耙子）
       const fingersClamped = clampWristPose(fingersOut, foreDir, normal)

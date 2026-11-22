@@ -18,6 +18,7 @@ import { NodeIO } from '@gltf-transform/core'
 import { poseJoints, POSES } from '../src/client/mannequin/poses.ts'
 import { JOINT_BONES } from '../src/client/mannequin/rig.ts'
 import { buildSuit } from '../src/client/mannequin/suit.ts'
+import { accumulateCorrective, bakeCorrective, ELBOW_CORRECTIVE_SPECS, KNEE_CORRECTIVE_SPECS } from '../src/client/mannequin/corrective.ts'
 import { computeBodyMetrics, poseTargets } from '../src/client/mannequin/targets.ts'
 import { PoseSolver } from '../src/client/mannequin/solver.ts'
 import { loadRigFixture } from '../tests/helpers/rig-fixture.ts'
@@ -157,6 +158,59 @@ const suitSkinIndex = suit.geometry.getAttribute('skinIndex').array
 const suitSkinWeight = suit.geometry.getAttribute('skinWeight').array
 console.log(`[suit] 壳顶点 ${suitPos.length / 3} 三角形 ${suitIndex.length / 3}`)
 
+// ── 矫正层（与运行时同源）：bind 变化后烘焙一次，按姿势累计叠加 ────────────
+let curPoseBones = null
+const correctiveInput = {
+  position: Float32Array.from(pos),
+  vertexCount: pos.length / 3,
+  skinIndex: new THREE.BufferAttribute(joints.slice(), 4),
+  skinWeight: new THREE.BufferAttribute(weights.slice(), 4),
+  boneIndex: (name) => boneList.findIndex((b) => b.name === name),
+  bindBonePos: (idx) => new THREE.Vector3(...bindWorld.get(boneList[idx].name)),
+  skinMatrixOf: (idx) => {
+    const name = boneList[idx].name
+    const q = new THREE.Quaternion(...curPoseBones.poseQuat.get(name))
+    const bw = bindWorld.get(name)
+    const wp = curPoseBones.poseWorld.get(name)
+    const m = new THREE.Matrix4().makeRotationFromQuaternion(q)
+    const off = new THREE.Vector3(bw[0], bw[1], bw[2]).applyQuaternion(q)
+    m.setPosition(wp[0] - off.x, wp[1] - off.y, wp[2] - off.z)
+    return m
+  },
+  poseTo: (joints) => {
+    curPoseBones = poseBones(joints, undefined)
+  },
+}
+const corrective = bakeCorrective(correctiveInput, [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS])
+
+/** bind 位置 + 该姿势的矫正位移（蒙皮前叠加，与 viewer 同口径）。 */
+function bindWithCorrective(table, rootOffset) {
+  const { poseWorld } = poseBones(table, rootOffset)
+  const corr = new Map()
+  if (process.env.NOCORR === '1') return Float32Array.from(pos)
+  accumulateCorrective(corrective, corr, {
+    bonePos: (n) => new THREE.Vector3(...poseWorld.get(n)),
+  })
+  if (process.env.CORRDBG === '1') {
+    let max = 0, maxVi = -1
+    for (const [vi, d] of corr) {
+      const len = d.length()
+      if (len > max) { max = len; maxVi = vi }
+    }
+    let bw = 0, bj = -1
+    for (let k = 0; k < 4; k++) {
+      const w = weights[maxVi * 4 + k]
+      if (w > bw) { bw = w; bj = joints[maxVi * 4 + k] }
+    }
+    console.log(`[corr] ${corr.size} 顶点 max ${max.toFixed(1)}mm @v${maxVi} bind=(${pos[maxVi*3].toFixed(2)},${pos[maxVi*3+1].toFixed(2)},${pos[maxVi*3+2].toFixed(2)}) 主骨=${jointNodes[bj].getName()} w=${bw.toFixed(2)} d=(${corr.get(maxVi).x.toFixed(2)},${corr.get(maxVi).y.toFixed(2)},${corr.get(maxVi).z.toFixed(2)})`)
+  }
+  const out = Float32Array.from(pos)
+  for (const [vi, d] of corr) {
+    out[vi * 3] += d.x; out[vi * 3 + 1] += d.y; out[vi * 3 + 2] += d.z
+  }
+  return out
+}
+
 // ── 渲染 ───────────────────────────────────────────────────────────────────
 /** 投影参数：由参考网格的包围盒算出（所有网格共用同一投影，否则各画各的会错位）。 */
 function makeProjection(cam, W, H, yaw, crop) {
@@ -293,7 +347,8 @@ function poseTable(poseId) {
 
 function poseMeshes(poseId) {
   const { table, rootOffset } = poseTable(poseId)
-  const body = skinMesh(pos, joints, weights, table, rootOffset)
+  const bodyBind = bindWithCorrective(table, rootOffset)
+  const body = skinMesh(bodyBind, joints, weights, table, rootOffset)
   // 落地：蒙皮后最低点归零（与 viewer 的 reground 同义）
   let minY = Infinity
   for (let i = 0; i < pos.length / 3; i++) {
@@ -361,6 +416,30 @@ function poseMeshes(poseId) {
       }
       meshes[0].vcolor = vc
     }
+  } else if (process.env.CROP === 'elbows') {
+    // 只画双臂（肩→肘→腕），投影裁到包围盒：评审肘部折痕/膨胀用
+    const want = new Set(['mixamorigLeftArm', 'mixamorigLeftForeArm', 'mixamorigLeftHand',
+      'mixamorigRightArm', 'mixamorigRightForeArm', 'mixamorigRightHand'])
+    const dom = (vi) => {
+      let bw = 0, bj = 0
+      for (let k = 0; k < 4; k++) {
+        const w = weights[vi * 4 + k]
+        if (w > bw) { bw = w; bj = joints[vi * 4 + k] }
+      }
+      return jointNodes[bj].getName()
+    }
+    const keepIdx = []
+    const keepVerts = new Set()
+    for (let t = 0; t < indices.length; t += 3) {
+      const a = indices[t], b = indices[t + 1], c = indices[t + 2]
+      if (want.has(dom(a)) && want.has(dom(b)) && want.has(dom(c))) {
+        keepIdx.push(a, b, c)
+        keepVerts.add(a); keepVerts.add(b); keepVerts.add(c)
+      }
+    }
+    meshes.length = 0
+    meshes.push({ pos: body, index: keepIdx, color: [196, 176, 158] })
+    meshes[0].crop = Array.from(keepVerts)
   } else if (process.env.CROP === 'hands') {
     // 只画手 + 大腿（看「手有没有落在大腿面上」用），投影裁到这两块的包围盒
     const want = new Set(['mixamorigLeftHand', 'mixamorigLeftHandEnd', 'mixamorigRightHand', 'mixamorigRightHandEnd',

@@ -18,7 +18,7 @@ import { computeCameraPose, type OrbitState, type ShotKind } from './camera.ts'
 import { poseJoints, type JointRotations } from './poses.ts'
 import { parseMorphAssets, BODY_GLB_FILE, MORPH_BIN_FILE, MORPH_MANIFEST_FILE, type MorphAssets } from './morph.ts'
 import { applyPreciseShape, writePositionToGeometry, type PreciseBodyParams } from './shape3.ts'
-import { accumulateCorrective, bakeCorrective, KNEE_CORRECTIVE_SPECS, type CorrectiveData, type CorrectiveInput } from './corrective.ts'
+import { accumulateCorrective, bakeCorrective, ELBOW_CORRECTIVE_SPECS, KNEE_CORRECTIVE_SPECS, type CorrectiveAngleCtx, type CorrectiveData, type CorrectiveInput } from './corrective.ts'
 import { buildSuit, applySuitDeform, SUIT_COLOR, SUIT_ROUGHNESS, type SuitBuild } from './suit.ts'
 import { PoseSolver, type EndEffectorId, type PoseTargets, type Vec3 } from './solver.ts'
 import { createSolverHost, type MannequinGeometry } from './host.ts'
@@ -327,17 +327,15 @@ export function createViewer(
         m.updateMatrixWorld(true)
       },
     }
-    correctiveData = bakeCorrective(input, KNEE_CORRECTIVE_SPECS)
-    // ⚠ 运行时矫正叠加暂禁用（2026-11-22 实机验收实测）：叠加后坐姿出现尖刺状
-    //   几何炸裂、切回 A-pose 也不消退；禁用后坐姿/求解全部正常。测试夹具路径
-    //   是绿的（pose-collapse 全角度 ≥0.97），说明烘焙数学没错，是**运行时接线**
-    //   有口径差（嫌疑：烘焙的蒙皮矩阵链与实机 SkinnedMesh 的 bindMatrix /
-    //   holder 世界链不同构）。修好前渲染走裸 LBS（膝盖塌缩回旧观感），门禁层
-    //   的矫正数学仍是验证过的（tests/pose-collapse.spec.ts）。复开条件：运行时
-    //   路径的烘焙对拍测试（夹具 vs viewer 同网格同权重逐位一致）先立起来。
-    correctiveData = null
+    // 屈曲读出改几何夹角（2026-11-23）：corrective-runtime-parity.spec.ts 证明
+    // 帧代数无罪（烘焙链 / shader 公式与夹具逐位一致），尖刺事故的状态层根因
+    // 有二 —— ① accumulate 按欧拉分量读 bin，求解过渡态「欧拉 x 很大而实际
+    //   折叠方向不同」会把大位移打在直腿上；② offsets 清零的帧不置 needsUpdate，
+    //   GPU 缓冲保留上一帧位移 → 切回 A-pose 不消退。①已改为几何夹角读出
+    //   （corrective.ts），②在 applyCorrectiveOverlay 修复。叠加复开 ✓
+    correctiveData = bakeCorrective(input, [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS])
     restorePoseAfterBake(bindHipsPos)
-    applyCorrectiveOverlay(currentPose)
+    applyCorrectiveOverlay()
   }
 
   /** 烘焙收尾：骨架从最后一个 bin 姿势恢复到当前姿势。 */
@@ -355,12 +353,21 @@ export function createViewer(
     model.updateMatrixWorld(true)
   }
 
-  /** 把矫正位移写进 geometry：base + overlay（换姿势时先清旧索引集）。 */
-  const applyCorrectiveOverlay = (joints: JointRotations): void => {
-    if (skinMesh === null || corrBaseM === null || correctiveData === null) return
-    accumulateCorrective(correctiveData, joints, correctiveOverlay)
+  /** 把矫正位移写进 geometry：base + overlay（换姿势时先清旧索引集）。
+   *  折叠角从**已摆好**的骨骼位置量（accumulate 的几何读出），调用方必须
+   *  先 applyRigPose。needsUpdate 两个分支都要置：offsets 清零（如切回
+   *  A-pose）时 GPU 缓冲也要刷新，否则上一帧位移残留在渲染里（2026-11-22
+   *  「尖刺不消退」事故根因之一）。 */
+  const applyCorrectiveOverlay = (): void => {
+    if (skinMesh === null || corrBaseM === null || correctiveData === null || binding === null) return
+    const b = binding
+    const ctx: CorrectiveAngleCtx = {
+      bonePos: (name) => b.byName.get(name)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3(),
+    }
+    accumulateCorrective(correctiveData, correctiveOverlay, ctx)
     const attr = skinMesh.geometry.getAttribute('position') as THREE.BufferAttribute
     const arr = attr.array as Float32Array
+    const wrote = correctiveApplied.length > 0
     for (const i of correctiveApplied) {
       arr[i * 3] = corrBaseM[i * 3]
       arr[i * 3 + 1] = corrBaseM[i * 3 + 1]
@@ -374,7 +381,7 @@ export function createViewer(
       next.push(i)
     }
     correctiveApplied = next
-    if (next.length > 0) attr.needsUpdate = true
+    if (wrote || next.length > 0) attr.needsUpdate = true
   }
 
   const applyPose = (joints: JointRotations, root?: Vec3): void => {
@@ -384,7 +391,7 @@ export function createViewer(
       binding.byName.get(BONE.hips)!.position.set(root.x, root.y, root.z)
     }
     applyRigPose(binding, joints)
-    applyCorrectiveOverlay(joints)
+    applyCorrectiveOverlay()
     reground()
     refreshPoseHeight()
     applyCamera()

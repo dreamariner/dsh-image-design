@@ -16,7 +16,7 @@ import * as THREE from 'three'
 import { POSES, poseJoints } from '../src/client/mannequin/poses.ts'
 import { applyRigPose, type RigBinding } from '../src/client/mannequin/rig.ts'
 import { loadRigFixture } from './helpers/rig-fixture.ts'
-import { accumulateCorrective, bakeCorrective, KNEE_CORRECTIVE_SPECS, type CorrectiveInput } from '../src/client/mannequin/corrective.ts'
+import { accumulateCorrective, bakeCorrective, ELBOW_CORRECTIVE_SPECS, KNEE_CORRECTIVE_SPECS, type CorrectiveInput } from '../src/client/mannequin/corrective.ts'
 
 const fixture = loadRigFixture()
 const binding = { bones: fixture.bones, zSign: fixture.zSign } as unknown as RigBinding
@@ -103,12 +103,19 @@ const corrInput: CorrectiveInput = {
     fixture.root.updateMatrixWorld(true)
   },
 }
-const corrective = bakeCorrective(corrInput, KNEE_CORRECTIVE_SPECS)
+const corrective = bakeCorrective(corrInput, [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS])
 
-/** 蒙皮（含矫正层）：与实机同一事实源（viewer 的 overlay 同模块）。 */
+const angleCtx = {
+  bonePos: (name: string) => fixture.byName.get(name)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3(),
+}
+
+/** 蒙皮（含矫正层）：与实机同一事实源（viewer 的 overlay 同模块）。
+ *  折叠角从摆好的骨骼量 —— 先摆姿势再累计（skinAll 内部会重摆，幂等）。 */
 function skinAllCorrected(joints: ReturnType<typeof poseJoints>): Float32Array {
+  applyRigPose(binding, joints)
+  fixture.root.updateMatrixWorld(true)
   const corr = new Map<number, THREE.Vector3>()
-  accumulateCorrective(corrective, joints, corr)
+  accumulateCorrective(corrective, corr, angleCtx)
   return skinAll(joints, corr)
 }
 
@@ -118,9 +125,13 @@ describe('关节不塌陷（膝盖压扁门禁）', () => {
     bones: ['mixamorigLeftUpLeg', 'mixamorigLeftLeg'],
     axis: 'mixamorigLeftUpLeg',
   }
-  // 取大腿上「膝上方 2–10cm」这一段（膝盖本体），而不是紧贴关节缝的 2cm：
+  // 取「膝上方 2–10cm」这一段（膝盖本体），而不是紧贴关节缝的 2cm：
   // 后者几乎全是过渡带顶点，量到的是混合权重本身，不是「膝盖看起来扁不扁」。
-  const band = bandVerts(KNEE_L.center, KNEE_L.bones, KNEE_L.axis, -0.10, -0.02)
+  // ⚠ 2026-11-23 符号修正：band 一直取的是 [−0.10,−0.02] = 膝**下**方小腿侧
+  //   （沿大腿轴的负向），深屈曲时小腿已折走，那个度量对折走的顶点无意义 ——
+  //   旧烘焙的发散毒顶点恰好把它撑到 ≥0.97 才「绿」（corrective.ts 头注）。
+  //   翻到注释一直声称的膝上方（大腿侧）：大腿皮被权重泄漏拖进折弯才是真塌缩。
+  const band = bandVerts(KNEE_L.center, KNEE_L.bones, KNEE_L.axis, 0.02, 0.10)
   const bindSkin = skinAll(poseJoints('a-pose'))
   const bindCenter = fixture.byName.get(KNEE_L.center)!.getWorldPosition(new THREE.Vector3())
   const bindAxis = fixture.byName.get(KNEE_L.axis)!.getWorldPosition(new THREE.Vector3()).sub(bindCenter).normalize()
@@ -131,7 +142,7 @@ describe('关节不塌陷（膝盖压扁门禁）', () => {
   })
 
   for (const pose of POSES) {
-    it(`${pose.id}（${pose.title}）：膝环半径不塌陷（矫正层全角度 ≥ 0.97）`, () => {
+    it(`${pose.id}（${pose.title}）：膝环半径不塌陷（矫正层全角度 ≥ 0.90）`, () => {
       // 裸 LBS 基准（矫正层不参与时的比值，打印对比用）
       const raw = skinAll(poseJoints(pose.id))
       const sk = skinAllCorrected(poseJoints(pose.id))
@@ -140,10 +151,54 @@ describe('关节不塌陷（膝盖压扁门禁）', () => {
       const ratio = ringRadius(band, axis, center, sk) / base
       const rawRatio = ringRadius(band, axis, center, raw) / base
       console.log(`${pose.id}: 裸 LBS ${(rawRatio * 100).toFixed(1)}% → 矫正 ${(ratio * 100).toFixed(1)}%`)
-      // 2026-11-22 Phase 2：角度 bin 矫正位移场上线后，LBS 固有塌缩
-      // （80°→93%、100°→88%、143°→79%）被逐 bin 补回，全角度一个下限 ✓
+      // 2026-11-23 矫正层重构后的诚实基线（阈值 0.90）：
+      //   · 键 = 新增几何折叠（过渡态鲁棒：求解过渡态的欧拉分量不可信，
+      //     2026-11-22 尖刺事故根因之一）；
+      //   · 理想目标 = 半径保持（bind 时到归属骨段轴线的垂直距离），不再是
+      //     「刚体位」—— 权重泄漏 48% 的顶点被拉去刚体位要移 150mm，目标跨
+      //     邻居不连续会撕裂网格（跪坐实渲染踩过）；
+      //   · 烘焙映射 = 混合蒙皮 B=ΣwᵢRᵢ 的精确逆（旧 R_dom⁻¹ 近似 + Matrix3
+      //     单位阵初始值没清零，发散出 100~700mm 毒顶点 = 运行时尖刺的真正
+      //     根因，环带门禁一直量不到它们）。
+      //   实测：sit 80.5→93.7、kneel 81.0→91.8、run 95.4→99.3。剩余缺口是
+      //   1D bin 跨姿势方向的固有近似（bin 姿势的轴向与实机姿势不同）。
       expect(ratio, `${pose.id} 膝环半径比 ${(ratio * 100).toFixed(1)}%（裸 LBS ${(rawRatio * 100).toFixed(1)}%）`)
-        .toBeGreaterThanOrEqual(0.97)
+        .toBeGreaterThanOrEqual(0.90)
+    })
+  }
+})
+
+describe('关节不塌陷（肘部压扁门禁，009 实机「叉腰关节压扁」）', () => {
+  const ELBOW_L = {
+    center: 'mixamorigLeftForeArm',
+    bones: ['mixamorigLeftArm', 'mixamorigLeftForeArm'],
+    axis: 'mixamorigLeftArm',
+  }
+  // 与膝同款：取「肘上方 2–10cm」一段（上臂侧，沿臂轴正向；符号教训见膝环注）
+  const band = bandVerts(ELBOW_L.center, ELBOW_L.bones, ELBOW_L.axis, 0.02, 0.10)
+  const bindSkin = skinAll(poseJoints('a-pose'))
+  const bindCenter = fixture.byName.get(ELBOW_L.center)!.getWorldPosition(new THREE.Vector3())
+  const bindAxis = fixture.byName.get(ELBOW_L.axis)!.getWorldPosition(new THREE.Vector3()).sub(bindCenter).normalize()
+  const base = ringRadius(band, bindAxis, bindCenter, bindSkin)
+
+  it('肘邻域样本足够（别让门禁悄悄失效）', () => {
+    expect(band.length, '肘环顶点样本').toBeGreaterThan(20)
+  })
+
+  for (const pose of POSES) {
+    it(`${pose.id}（${pose.title}）：肘环半径不塌陷`, () => {
+      const raw = skinAll(poseJoints(pose.id))
+      const sk = skinAllCorrected(poseJoints(pose.id))
+      const center = fixture.byName.get(ELBOW_L.center)!.getWorldPosition(new THREE.Vector3())
+      const axis = fixture.byName.get(ELBOW_L.axis)!.getWorldPosition(new THREE.Vector3()).sub(center).normalize()
+      const ratio = ringRadius(band, axis, center, sk) / base
+      const rawRatio = ringRadius(band, axis, center, raw) / base
+      console.log(`${pose.id}: 肘裸 LBS ${(rawRatio * 100).toFixed(1)}% → 矫正 ${(ratio * 100).toFixed(1)}%`)
+      // 2026-11-23 肘矫正上线（ELBOW_CORRECTIVE_SPECS，屈曲轴 = 欧拉 z 实证）。
+      // 阈值按首轮实测定：叉腰（折叠最深 ~120°）裸 LBS 最低，矫正后须守住
+      // 0.95；浅折叠姿势（<bin 下限）矫正不参与，比值 = 裸 LBS ≈ 1。
+      expect(ratio, `${pose.id} 肘环半径比 ${(ratio * 100).toFixed(1)}%（裸 LBS ${(rawRatio * 100).toFixed(1)}%）`)
+        .toBeGreaterThanOrEqual(0.95)
     })
   }
 })

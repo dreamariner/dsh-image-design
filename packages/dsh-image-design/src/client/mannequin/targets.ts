@@ -235,13 +235,17 @@ function run(m: BodyMetrics): PoseTargets {
   // 前后摆的手位置 + 指尖沿肩→手线（构建期算好，确定性 ✓）
   // 指尖不显式给（2026-11-19）：屈肘意图下指尖顺前臂延伸（foreDir 缺省），
   // 腕零折；肘位由 poleHint 定。显式沿肩→手线会跟前臂折出 40°+ 的腕角 ✗
-  const armHand = (side: 'L' | 'R', sx: number, yDrop: number, z: number, hint: 'back' | 'out' | 'up') => {
+  const armHand = (
+    side: 'L' | 'R', sx: number, yDrop: number, z: number,
+    hint: 'back' | 'out' | 'up', forward: Vec3,
+  ) => {
     const s = side === 'L' ? 1 : -1
     const pos = { x: s * (m.shoulderHalf + sx), y: shY - m.armLen * yDrop, z }
     return {
       pos,
       normal: hangingPalm(side),
       poleHint: hint,
+      forward,
     }
   }
   return {
@@ -252,8 +256,15 @@ function run(m: BodyMetrics): PoseTargets {
       // 手略在肩**外侧**（sx 略正）：腕那截肉厚 ~3cm，腕放在肩的内侧会整只陷进
       // 胸廓（实测右手入胸 32mm）✓。外扩量取 1.5cm：再大（上臂外展）会把上臂
       // 抬平（2026-11-19 实测：sx 0.10/0.14 时肘与肩同高、上臂水平外展 90°）✗
-      handL: armHand('L', 0.015, 0.5, -m.armLen * 0.30, 'back'),
-      handR: armHand('R', 0.015, 0.42, m.armLen * 0.44, 'out'),
+      // 摆臂语义（2026-11-22 实机验收：手臂扭曲不符合人体生物力学）：
+      //   · 前摆手 poleHint 'back'（肘在肩线下方略偏后 → 前臂水平向前），
+      //     原值 'out' 把肘完全甩向外侧（肘候选表 'out' = 全外展）✗；
+      //   · 后摆手 poleHint 'up'（肘在线上方 → 前臂向后下顺摆），
+      //     原值 'back' 让肘掉到线下 → 前臂斜向外 ✗；
+      //   · forward = 指尖方向意图：前摆向前、后摆向后下（腕不再用极端欧拉
+      //     代偿掌向，实测腕 z 欧拉 2.71 rad ≈ 155°）✓
+      handL: armHand('L', 0.015, 0.55, -m.armLen * 0.45, 'up', { x: 0, y: -0.35, z: -1 }),
+      handR: armHand('R', 0.015, 0.46, m.armLen * 0.36, 'back', { x: 0, y: -0.15, z: 1 }),
     },
   }
 }

@@ -42,7 +42,7 @@
   "scripts": {
     "build": "node scripts/generate-icon-art.mjs && tsdown --config tsdown.host.config.ts && tsdown --config tsdown.client.config.ts && tsc -p tsconfig.types.json",
     "dev": "tsdown --watch",
-    "prepare": "pnpm run build && node ../../scripts/sync-pack-docs.mjs"
+    "prepare": "pnpm run build && dsh-ctl sync-pack-docs"
   },
   "keywords": [
     "dsh",
@@ -102,6 +102,7 @@
     "react-dom": "^18.2.0",
     "tsdown": "^0.22.2",
     "typescript": "^5.9",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "@dreamariner/dsh-ctl": "link:../../../create-dsh-plugin/packages/dsh-ctl"
   }
 }

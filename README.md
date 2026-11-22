@@ -126,7 +126,7 @@ pnpm build         # 单次构建（pnpm -r build）
 ```
 
 - **pnpm dev**：watch 重建各包 `lib/index.js`（host 半边）与 `lib/client.js`（client 半边，若有）。
-- **pnpm dev:hmr**：项目级接线（`scripts/dev-hmr.mjs` 一份），把**全部插件包**的
+- **pnpm dev:hmr**：项目级接线（`dsh-ctl dev-hmr` 一份），把**全部插件包**的
   `lib/` 注册进本机 home patch（`$DSH_HOME/cordis.patch.yml`）的 hmr watch 根；
   add 新插件后重跑一次即可。**注册后需重启实例一次**，之后的 host 半边改动随
   `pnpm dev` 重建即时热重载（免重启、PID 不变）。`--remove` 注销本仓全部注册。

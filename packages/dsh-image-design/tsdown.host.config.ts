@@ -2,7 +2,7 @@ import { typertPlugin } from '@deepseek-ai/dsh-typert-generator/tsdown'
 import { defineConfig } from 'tsdown'
 import { fileURLToPath } from 'node:url'
 // 项目共用脚本住根 scripts/（一仓一份，add 插件不复制）
-import { hostDeps, readManifest } from '../../scripts/lib/manifest-deps.mjs'
+import { hostDeps, readManifest } from '@dreamariner/dsh-ctl/manifest-deps'
 
 // host 段构建（tsdown.host.config.ts）：src/index.ts（+ src/types.ts 类型转发壳）→
 // lib/index.js（ESM，宿主进程装载）。typertPlugin 在这一步生成 lib/typert.host.*

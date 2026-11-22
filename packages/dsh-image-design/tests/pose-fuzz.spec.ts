@@ -7,6 +7,7 @@
 // 确定性：mulberry32 种子化 → 用例序列逐位可复现 → 回归可比对、事故可归档。
 
 import { describe, expect, it } from 'vitest'
+import * as THREE from 'three'
 import { loadRigFixture } from './helpers/rig-fixture.ts'
 import { runFuzz, summarize, mulberry32, randomTargetOf, runFuzzCase, morphedFixture, randomBodyParams } from './helpers/pose-fuzz.ts'
 import { computeBodyMetrics } from '../src/client/mannequin/targets.ts'

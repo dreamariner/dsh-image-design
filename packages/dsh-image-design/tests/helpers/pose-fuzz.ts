@@ -16,7 +16,7 @@ import { createSolverHostFixture } from './solver-host.ts'
 import { poseContactJoints, skinPositions, dominantBone, type PoseContact } from './pose-contact.ts'
 import { BodyPartCollider, CollisionSurface } from '../../src/client/mannequin/contact.ts'
 import { computeBodyMetrics, poseTargets, TARGET_PRESET_IDS, type BodyMetrics } from '../../src/client/mannequin/targets.ts'
-import { PoseSolver, type PoseTargets } from '../../src/client/mannequin/solver.ts'
+import { PoseSolver, type PoseTargets, type EndEffectorId, type EndEffectorTarget } from '../../src/client/mannequin/solver.ts'
 import type { JointRotations } from '../../src/client/mannequin/poses.ts'
 import { parseMorphAssets } from '../../src/client/mannequin/morph.ts'
 import { applyPreciseShape, type PreciseBodyParams } from '../../src/client/mannequin/shape3.ts'
@@ -35,6 +35,8 @@ export function mulberry32(seed: number): () => number {
 
 const ASSET_DIR = join(import.meta.dirname, '..', '..', 'assets')
 
+type EndEffectorKey = EndEffectorId
+
 /** 生成一个随机的解剖学上说得过去的目标集（50% 预设微扰 + 50% 全随机）。 */
 export function randomTargetOf(rng: () => number, metrics: BodyMetrics): PoseTargets {
   const groundY = metrics.groundY
@@ -48,9 +50,9 @@ export function randomTargetOf(rng: () => number, metrics: BodyMetrics): PoseTar
     const base = poseTargets(id, metrics)
     if (base !== null) {
       const effectors: PoseTargets['effectors'] = {}
-      for (const [k, t] of Object.entries(base.effectors) as [string, NonNullable<PoseTargets['effectors'][string]>][]) {
-        if (t.pos === undefined) { effectors[k as 'handL'] = t; continue }
-        effectors[k as 'handL'] = {
+      for (const [k, t] of Object.entries(base.effectors) as Array<[EndEffectorKey, EndEffectorTarget]>) {
+        if (t.pos === undefined) { effectors[k] = t; continue }
+        effectors[k] = {
           pos: {
             x: jitter(t.pos.x, 0.12),
             y: k.startsWith('foot')

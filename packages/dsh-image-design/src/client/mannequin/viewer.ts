@@ -154,6 +154,16 @@ export function createViewer(
   // ── 物理求解（issue 005）：意图目标 → 关节角 ──
   /** 求解器（意图 → 物理 + 约束 + IK → 关节角）。 */
   let solver: PoseSolver | null = null
+  /**
+   * 几何宿主（探针 / 球云 / 锚点代理 / 手部尺寸）。
+   *
+   * 体型 morph 会改 bind 位置 → applyBody 里 rebind 重测，碰撞与渲染回到
+   * 同一事实源（此前 morph 后求解器一直按裸网格量碰撞，胖体型的肚子在
+   * 碰撞里不存在，2026-11-22 修正）✓。
+   */
+  let host: ReturnType<typeof createSolverHost> | null = null
+  /** rebind 的防抖键（morph 参数没变就不重测，滑杆拖动不抖）。 */
+  let lastRebindKey = ''
   /** 意图目标（拖肢体 / 切预设改它）。 */
   let currentTargets: PoseTargets | null = null
   /** 身体尺寸（按体型算目标用）。 */
@@ -246,6 +256,19 @@ export function createViewer(
       suitMesh.geometry.getAttribute('position').needsUpdate = true
       suitMesh.geometry.getAttribute('normal').needsUpdate = true
       suitMesh.geometry.computeBoundingSphere()
+    }
+    // 3.6) 球云/探针重测：morph 改了 bind 位置，宿主按**形变后**的位置重测。
+    //      此前 morph 后求解器一直按裸网格量碰撞（胖体型的肚子在碰撞里不存在）✓。
+    //      参数没变就不重测（滑杆连发防抖）；重测后重建求解器并按当前意图重解
+    //      （新体型 = 新几何量，同目标重新落定 → 确定性语义保留 ✓）。
+    {
+      const key = JSON.stringify(currentBody)
+      if (host !== null && key !== lastRebindKey) {
+        lastRebindKey = key
+        host.rebind(new Float32Array(skinMesh.geometry.getAttribute('position').array as Float32Array))
+        solver = new PoseSolver(host, { groundY: metrics?.groundY ?? 0 })
+        if (currentTargets !== null) solver.setTargets(currentTargets, { reset: true })
+      }
     }
     // 4) 应用缩放
     holder.scale.setScalar(scale)
@@ -342,7 +365,7 @@ export function createViewer(
         {
           const built = createMeshGeometry(model, skinMesh, binding)
           dominantBones = built.dominant
-          const host = createSolverHost(built.geom, binding)
+          host = createSolverHost(built.geom, binding)
           metrics = computeBodyMetrics((name) => built.geom.boneAt(name))
           solver = new PoseSolver(host, { groundY: metrics.groundY })
         }

@@ -180,7 +180,7 @@ export class EllipsoidSegment {
    * 得到的 u/v 是任意方向 → 半轴（宽/深）会张冠李戴 → 语义锚点解析出的接触点偏好几厘米。
    * 骨的局部轴（绑定姿态 = 模型轴）解剖方向明确，且随骨刚性旋转 ✓。
    */
-  private readonly orientation?: THREE.Quaternion
+  private orientation?: THREE.Quaternion
   /**
    * 半径沿轴向的剖面（解剖位置 t → 半轴半径）。
    *
@@ -207,6 +207,20 @@ export class EllipsoidSegment {
     this.orientation = orientation?.clone()
     this.profile = profile
     this.radial = radial
+  }
+
+  /**
+   * 跟随当前姿势：段端点与截面基就地更新（ BoneCloud 每子步调用 ✓）。
+   *
+   * 半径剖面（profile/radial）是绑定姿态量出的静态量，不随姿势变 ✓。
+   */
+  setEndpoints(a: THREE.Vector3, b: THREE.Vector3, orientation?: THREE.Quaternion): void {
+    this.a.copy(a)
+    this.b.copy(b)
+    if (orientation !== undefined) {
+      if (this.orientation === undefined) this.orientation = orientation.clone()
+      else this.orientation.copy(orientation)
+    }
   }
 
   /** 某轴向参数处的半轴半径（有剖面用剖面，否则用整段常数）。 */

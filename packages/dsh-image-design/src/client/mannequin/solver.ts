@@ -24,6 +24,7 @@ import {
   type HandFrame, type TwoBoneSolution,
 } from './ik.ts'
 import type { EllipsoidSegment } from './contact.ts'
+import type { BodyCloud } from './sphere-cloud.ts'
 
 export type EndEffectorId = 'handL' | 'handR' | 'footL' | 'footR'
 
@@ -120,13 +121,20 @@ export interface SolverHost {
    * （walk 实测右手指尖入腿 53mm，探针只判 5mm）✓。
    */
   effectorVolumeVerts(id: EndEffectorId): number[]
-  /** 体段的解析代理（按当前姿势重建：轴心随骨走，半轴半径固定）。 */
-  segments(): EllipsoidSegment[]
   /**
-   * 语义锚点用的**整段**代理（leftThigh / rightThigh / leftShin / rightShin / torso）。
+   * 体段球云（issue 009 Phase 1）：运行时碰撞的**单一事实源**。
    *
-   * 与 segments() 的区别：碰撞代理把大腿拆成上下两半（半径按分位数量），
-   * 锚点要的是「整条大腿」——「手搭在大腿中段」说的是整条腿的位置。
+   * 球从形变网格自动导出（每体段 k-means 聚类，球心 = 最刚顶点的蒙皮位置、
+   * 半径 = 绑定 p90），渲染成什么样碰撞就是什么样 —— 旧解析代理与网格双源
+   * 手工同步的全部口径补丁（双收缩、锁骨补录、SAFE 1.5cm）就此删除 ✓。
+   * 体型 morph 后 host.rebind 重测，球云自动跟上新体型 ✓。
+   */
+  cloudVerts(): number[]
+  cloud(): BodyCloud
+  /**
+   * 语义锚点用的**整段**解析代理（leftThigh / rightThigh / leftShin / rightShin / torso）。
+   *
+   * 锚点要的是「沿轴量表面」（surfaceAlong），保留解析形式；碰撞本体走球云 ✓。
    */
   anchorSegment(name: string): EllipsoidSegment | undefined
   /** 手部静息系（掌心法向 + 手轴），用于把掌心摆到目标朝向上。 */
@@ -674,7 +682,7 @@ export class PoseSolver {
     align: THREE.Vector3 | null = null,
   ): THREE.Vector3 {
     const lateral = side === 'Left' ? 1 : -1
-    const segments = this.host.segments()
+    const cloud = this.host.cloud()
     const current = this.poleChoice[side]
     const scoreOf = (pole: THREE.Vector3): number => {
       const ik = solveTwoBone(chain, target, pole)
@@ -682,10 +690,8 @@ export class PoseSolver {
       const foreMid = ik.elbowPos.clone().add(target).multiplyScalar(0.5)
       let clearance = Infinity
       for (const p of [upperMid, ik.elbowPos, foreMid]) {
-        for (const seg of segments) {
-          const d = seg.distance(p)
-          if (d < clearance) clearance = d
-        }
+        const d = cloud.gap(p)
+        if (d < clearance) clearance = d
       }
       return clearance
     }
@@ -869,9 +875,9 @@ export class PoseSolver {
       const cand = shoulderPos.clone().addScaledVector(candDir, len)
       const candPole = this.chooseArmPole(side, chain, cand, hint)
       const candIk = solveTwoBone(chain, cand, candPole)
-      // 安全余量：代理比网格胖，判 0 时网格仍可能陷进去（实测 19mm）
+      // 安全余量：球云略有欠覆盖（p90 半径），留 8mm 缓冲
       const clear = this.armClearance(candIk, cand, shoulderPos)
-      if (clear >= 0.015) {
+      if (clear >= 0.010) {
         return { target: cand, pole: candPole, ik: candIk }
       }
     }
@@ -918,31 +924,26 @@ export class PoseSolver {
   /**
    * 手臂（肩→肘→腕）离身体的间隙（米）：负 = 穿进身体了。
    *
-   * 取样：上臂中点、肘、前臂中点 —— 三处都要不穿才算手臂没穿模 ✓。
+   * 取样：上臂中点、肘、前臂中点 3/4、前臂中点、腕 —— 五处都要不穿才算手臂没穿模 ✓
+   * （球云口径：gap 就是到形变网格的近似带符号距离）。
    */
   private armClearance(
     ik: TwoBoneSolution,
     target: THREE.Vector3,
     shoulderPos: THREE.Vector3,
   ): number {
+    const cloud = this.host.cloud()
     const samples = [
       shoulderPos.clone().add(ik.elbowPos).multiplyScalar(0.5),
       ik.elbowPos.clone(),
       ik.elbowPos.clone().add(target).multiplyScalar(0.5),
-      // 前臂近腕 3/4 处：前臂斜切胸腹角时最深处在中点靠腕一侧（2026-11-19 实测
-      // 手拖进腹部：中点 −11mm、3/4 处更深 → 网格 56mm），中点一个样本看不住 ✓
       ik.elbowPos.clone().lerp(target, 0.75),
-      // ⚠ 腕点（= 收缩后的目标）本身也要查（2026-11-18 实测）：只查上臂/肘/前臂时，
-      //   收缩候选会把腕塞进胸腔（肘与前臂都「贴着」体表、腕却在体内）→ 手插进躯干
-      //   62mm。腕在体表之外 + 链上各点不穿，才算这条候选成立 ✓。
       target.clone(),
     ]
     let worst = Infinity
     for (const p of samples) {
-      for (const seg of this.host.segments()) {
-        const d = seg.distance(p)
-        if (d < worst) worst = d
-      }
+      const d = cloud.gap(p)
+      if (d < worst) worst = d
     }
     return worst
   }
@@ -959,34 +960,27 @@ export class PoseSolver {
    * 所以要把「掌心 + 指尖」几个采样点一起推到体外 ✓。
    */
   private projectOutOfBody(p: THREE.Vector3, id: EndEffectorId, forward: THREE.Vector3, normal: THREE.Vector3): void {
-    const segments = this.host.segments()
+    const cloud = this.host.cloud()
     const samples = this.orientedOffsets(id, forward, normal)
     // 脚跳过**同侧**腿段（与 applyContacts 同规则）：脚的静置摆动就在自己的
-    // 小腿/大腿代理旁，静态脚样本一伸进去就被往外推 → 目标漂移不落定
+    // 小腿/大腿球云旁，静态脚样本一伸进去就被往外推 → 目标漂移不落定
     //（实测 walk/run/kneel 落定=否）✓。
     const skipOwnLeg = id === 'footL' || id === 'footR'
     const ownSide = id === 'footL' || id === 'handL' ? 'left' : 'right'
-    const segs = skipOwnLeg ? segments.filter((seg) => !seg.name.startsWith(ownSide)) : segments
-    // 逐采样点迭代推出：每个采样点用它**自己**的外向。
-    //
-    // 为什么不能只按最深采样推一次（旧实现）：手横穿身体时（腕在一侧体内、指尖从
-    // 另一侧穿出），腕点的外向指向侧面、指尖的外向指向前方 —— 按腕的外向推一次，
-    // 手整体平移后指尖还是插在身体里（实测怎么推都 57~117mm）。
-    // 迭代 4 轮：每轮处理当前最深的采样点，整条手的体积逐步挪出体外 ✓。
+    const exclude = skipOwnLeg
+      ? (part: string): boolean => part.startsWith(ownSide)
+      : undefined
+    // 逐采样点迭代推出：每个采样点用它**自己**的外向（球云 deepest 给）。
     for (let iter = 0; iter < 4; iter++) {
       let moved = false
       for (const s of samples) {
-        for (const seg of segs) {
-          const q = tmpB.copy(p).add(s)
-          const d = seg.distance(q)
-          if (d >= 0) continue
-          const outward = seg.probe(q)?.outward ?? null
-          if (outward === null) continue
-          // 推到表面**外侧 5mm**：正好贴面的话接触每步都在临界触发，
-          // 推出方向又随位置摆动 → 目标点乱抖 → 求解发散。
-          p.addScaledVector(outward, -d + 0.005)
-          moved = true
-        }
+        const q = tmpB.copy(p).add(s)
+        const hit = cloud.deepest(q, exclude)
+        if (hit === null || hit.gap >= 0) continue
+        // 推到球云表面外侧 8mm：球有 ±8mm 偏差带，推 5mm 仍可能停在真面内侧；
+        // 正好贴面的话接触每步都在临界触发 → 目标点乱抖 → 求解发散。
+        p.addScaledVector(hit.outward, -hit.gap + 0.005)
+        moved = true
       }
       if (!moved) break
     }
@@ -1040,28 +1034,28 @@ export class PoseSolver {
     normal: THREE.Vector3,
     id: EndEffectorId,
   ): THREE.Vector3 {
-    const segments = this.host.segments()
+    const cloud = this.host.cloud()
     const offsets = this.orientedOffsets(id, forward, normal)
     if (offsets.length === 0) return forward.clone()
-    // 同侧腿段用深触发（−4cm）：手贴着自己的腿路过是常态（stand 垂手），代理偏肥
-    // 会把「擦边」误判体内 → 大腕屈（实测 stand 腕屈 7°→57°）；真把手戳进自己
-    // 腿里的穿深在 4cm+。躯干与对侧肢体不豁免（跨中线/按胸口是真问题）✓。
+    // 同侧腿段用深触发（−2cm）：手贴着自己的腿路过是常态（stand 垂手），球云
+    // 贴着腿面时会把「擦边」误判体内 → 大腕屈（实测 stand 腕屈 7°→57°）；真把手
+    // 戳进自己腿里的穿深在 2cm+。躯干与对侧肢体不豁免（跨中线/按胸口是真问题）✓
+    //（球云 = 形变网格口径，死区从代理时代的 −4cm/−1.5cm 收窄到 −2cm/−6mm ✓）。
     const ownPrefix = id === 'handL' ? 'left' : 'right'
-    const isOwnLegSeg = (segName: string): boolean =>
-      segName.startsWith(ownPrefix) && (segName.includes('Thigh') || segName.includes('Shin'))
-    const deadbandFor = (segName: string): number => (isOwnLegSeg(segName) ? -0.04 : -0.015)
+    const isOwnLegPart = (part: string): boolean =>
+      part.startsWith(ownPrefix) && (part.includes('Thigh') || part.includes('Shin'))
+    const deadbandFor = (part: string): number => (isOwnLegPart(part) ? -0.02 : -0.008)
     let deepest = 0
     let outward: THREE.Vector3 | null = null
     let deepestOffset: THREE.Vector3 | null = null
     for (const off of offsets) {
       const q = tmpB.copy(wristPos).add(off)
-      for (const seg of segments) {
-        const d = seg.distance(q)
-        if (d < deepest && d < deadbandFor(seg.name)) {
-          deepest = d
-          outward = seg.probe(q)?.outward ?? null
-          deepestOffset = off.clone()
-        }
+      const hit = cloud.deepest(q)
+      if (hit === null) continue
+      if (hit.gap < deepest && hit.gap < deadbandFor(hit.part)) {
+        deepest = hit.gap
+        outward = hit.outward
+        deepestOffset = off.clone()
       }
     }
     if (outward === null || deepestOffset === null) {
@@ -1075,21 +1069,12 @@ export class PoseSolver {
     const out = forward.clone()
     const rotated = new THREE.Vector3()
     // 「改善即收」：转一个小角度只要让指尖深度**变浅**就接受。
-    //
-    // 为什么不要求「完全转出体外」：边缘情形（手指贴着体表搭着）没有能把指尖
-    // 完全转出去的角度，旧判据会一路转满 70°，下一子步探针又变、再转 ——
-    // 两个状态之间 2-周期震荡、永不落定（2026-11-18 实测 kneel 落定=否）。
-    // 改善即收让深度单调变浅 → 收敛 ✓；没有改善就不转（保持稳定）✓。
     for (const theta of [0.2, 0.4, 0.7, 1.0, 1.22]) {
       out.copy(forward).applyAxisAngle(axis, theta)
       // 手是刚体：手指偏移向量跟着手系一起转（绕同一轴、同一角）
       rotated.copy(offset0).applyAxisAngle(axis, theta)
       const tipQ = tmpB.copy(wristPos).add(rotated)
-      let worst = 0
-      for (const seg of segments) {
-        const d = seg.distance(tipQ)
-        if (d < worst) worst = d
-      }
+      const worst = cloud.gap(tipQ)
       if (worst > deepest + 0.002) return out
     }
     return forward.clone()
@@ -1284,31 +1269,34 @@ export class PoseSolver {
   private applyContacts(): void {
     const positions = this.probePositions
     if (positions === null) return
-    const segments = this.host.segments()
+    const cloud = this.host.cloud()
     for (const p of this.particles.values()) {
       const range = this.probeRanges.get(p.id)
       if (range === undefined) continue
       let deepest = 0
       let outward: THREE.Vector3 | null = null
-      // 自碰撞排除：脚不与**同侧**腿的体段碰撞（脚跟探针就在踝附近，会被判成陷进小腿
-      //   → 接触求解把脚持续往外推 → 脚漂走 8cm，实测）。
+      // 自碰撞排除：脚不与**同侧**腿的球云碰撞（脚跟探针就在踝附近，会被判成
+      //   陷进小腿 → 接触求解把脚持续往外推 → 脚漂走 8cm，实测）。
       //   异侧的腿与躯干照常参与 ✓（脚碰另一条腿要挡 ✓）。
-      const side = p.id === 'footL' || p.id === 'handL' ? 'Left' : 'Right'
       const skipOwnLeg = p.id === 'footL' || p.id === 'footR'
+      const ownSide = p.id === 'footL' || p.id === 'handL' ? 'left' : 'right'
+      const exclude = skipOwnLeg
+        ? (part: string): boolean => part.startsWith(ownSide)
+        : undefined
       for (let k = range.start; k < range.start + range.count; k++) {
         const wp = tmpB.set(positions[k * 3], positions[k * 3 + 1], positions[k * 3 + 2])
-        for (const seg of segments) {
-          if (skipOwnLeg && seg.name.startsWith(side === 'Left' ? 'left' : 'right')) continue
-          const d = seg.distance(wp)
-          if (d < deepest) {
-            deepest = d
-            outward = seg.probe(wp)?.outward ?? null
-          }
+        const hit = cloud.deepest(wp, exclude)
+        if (hit !== null && hit.gap < deepest) {
+          deepest = hit.gap
+          outward = hit.outward
         }
       }
-      if (deepest < 0 && outward !== null) {
-        // 位置修正：沿外推方向补回陷入的量
-        p.pos.addScaledVector(outward, -deepest)
+      // 触发带 5mm 死区：角向剖面残余偏差 ~±5mm，贴面姿势的探针读数天然在
+      // −5mm 内；无死区会每子步微推 → 恒定位移 → 恒定速度 → 不落定。
+      // 推完留 2mm 余量同理 ✓（粒子不直接驱动关节，死区只影响收敛速度）。
+      if (deepest < -0.005 && outward !== null) {
+        // 位置修正：沿外推方向补回陷入的量（留 2mm 贴面余量）
+        p.pos.addScaledVector(outward, -(deepest + 0.002))
         // 摩擦：切向**位移**衰减（PBD 的做法；速度由 updateVelocities 反推，
         // 直接改速度会被随后的速度更新覆盖掉）
         const disp = tmpA.copy(p.pos).sub(p.prev)
@@ -1383,13 +1371,14 @@ export class PoseSolver {
       // −1.5cm 的门槛让纠正完全不触发 → 前臂 56mm 插进躯干网格。全部候选
       // 失败时保持原目标（goal 已是「可达 ∩ 体外」，擦碰比把腕塞进体内好 ✓）。
       const fullClear = this.armClearance(ik, target, shoulderPos)
-      const shouldTry = this.armShrunk[side] ? fullClear < 0 : fullClear < -0.008
+      // 球云对椭圆截面有 ~±8mm 方向性偏差：触发 −15mm（真穿深 ~7mm+ 才收回）、
+      // 退出 ≥ −5mm（施密特滞回；退出带要盖住「贴面 −8mm」的偏差读数，否则
+      // 贴着躯干的链会永远留在收回态）。
+      const shouldTry = this.armShrunk[side] ? fullClear < -0.004 : fullClear < -0.010
       if (shouldTry) {
         let resolved = false
-        // 代理比网格胖：代理判「刚好不穿」时网格仍可能陷进去十几毫米
-        // （实测手拖进腹部：上臂陷躯干网格 19mm，代理判 0）。
-        // 所以候选要留**安全余量**（代理外 1.5cm），网格才真不穿 ✓。
-        const SAFE = 0.015
+        // 角向剖面残余偏差 ~±5mm：候选留 10mm 安全余量
+        const SAFE = 0.010
         // 无解时退而求其次：取「最不穿」的候选，而不是原样保留（更少穿模 ✓）
         let bestTarget: THREE.Vector3 | null = null
         let bestPole: THREE.Vector3 | null = null
@@ -1499,7 +1488,7 @@ export class PoseSolver {
       joints.neck = { x: pitch * (1 - share * 2), y: 0, z: 0 }
     }
 
-    // 应用姿势 → 只蒙皮碰撞探针（碰撞测量用）
+    // 应用姿势 → 只蒙皮碰撞探针 + 球云球心顶点（碰撞测量用）
     const allProbes: number[] = []
     this.probeRanges.clear()
     for (const [id, p] of this.particles) {
@@ -1508,6 +1497,8 @@ export class PoseSolver {
       allProbes.push(...idxs)
     }
     this.probePositions = this.host.applyPose(joints, this.targets.root, allProbes)
+    // 碰撞云跟随当前骨位（段端点/截面基从骨取，零蒙皮开销 ✓）
+    this.host.cloud().refresh()
     // 记录「蒙皮那一刻」探针相对**腕/踝骨**的偏移（体积投影 / 指尖修正用）。
     // ⚠ 必须挂在骨上、不能挂在粒子上：IK 解出的腕骨不一定落在粒子位置
     //   （可达域夹取 / 接触推挤都会让两者分开），挂粒子上 offset 整体错位，

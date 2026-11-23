@@ -101,6 +101,15 @@ export function makeHandFrame(forward: THREE.Vector3, normal: THREE.Vector3): Ha
  * @param parentQuat 腕骨的父骨（上臂/前臂）解出后的世界朝向。
  */
 export function solveHandOrientation(rest: HandFrame, desired: HandFrame, parentQuat: THREE.Quaternion): THREE.Quaternion {
+  // 腕的局部旋转 = 前臂当前朝向⁻¹ × 手的目标世界朝向 ✓
+  //
+  // ⚠ 2026-11-23 修正（用户实机「左手向后扭曲」）：旧实现多乘了一个
+  //   「手骨绑定朝向」F_rest⁻¹（world = mDesired · mRest⁻¹）—— 腕的局部旋转
+  //   于是被整体错开一个绑定角。手臂一旦离开绑定姿态（跑姿后摆 = 前臂转了
+  //   139°），腕的世界朝向就等于「期望系 × 绑定朝向」= 掌心翻到体外、手指
+  //   反折（实机实测：左手掌心偏离预期 111°，腕折被欧拉分解翻转）。
+  //   绑定姿态下两式等价（此时 F_cur = F_rest），所以只有摆臂/贴面这类
+  //   「手臂离开绑定姿态」的场景才暴露 ⇒ 一直误判成腕限位问题。
   const mRest = new THREE.Matrix4().makeBasis(rest.forward, rest.normal, rest.side)
   const mDesired = new THREE.Matrix4().makeBasis(desired.forward, desired.normal, desired.side)
   const world = new THREE.Matrix4().multiplyMatrices(mDesired, mRest.clone().invert())

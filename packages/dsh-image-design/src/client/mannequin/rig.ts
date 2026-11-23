@@ -80,6 +80,16 @@ export interface RigBinding {  bones: Map<JointName, THREE.Object3D>
   boneAxis: Map<string, THREE.Vector3>
   /** 骨名 → 绑定姿态局部位置（骨链长度调整的基准）。 */
   boneRestLocal: Map<string, THREE.Vector3>
+  /**
+   * 骨名 → **绑定姿态的世界朝向**（2026-11-23 新增）。
+   *
+   * 腕的局部旋转要乘它：手的世界朝向 = 前臂当前朝向 × 腕局部旋转，而「手」的
+   * 解剖系（指尖向/掌心法向）与**手骨自身朝向**之间有一个绑定姿态的固定偏移
+   * —— 漏掉这个偏移，手臂一旦离开绑定姿态（跑姿摆臂 = 前臂转 139°），腕的
+   * 世界朝向就整体错一个绑定角 ⇒ 掌心翻到体外、手指反折（实机用户反馈）。
+   * 在 bindRig 里捕获（此刻骨架正处于绑定姿态 ✓，常量，不随姿势变）。
+   */
+  boneRestQuat: Map<string, THREE.Quaternion>
 }
 
 /** 从加载好的 glTF 场景抓骨架。 */
@@ -124,7 +134,11 @@ export function bindRig(scene: THREE.Object3D): RigBinding {
     const dir = child.getWorldPosition(new THREE.Vector3()).sub(node.getWorldPosition(new THREE.Vector3()))
     if (dir.lengthSq() > 1e-12) boneAxis.set(name, dir.normalize())
   }
-  return { bones, restWorld, restLocal, byName, zSign, boneRest, boneAxis, boneRestLocal }
+  const boneRestQuat = new Map<string, THREE.Quaternion>()
+  for (const [name, node] of byName) {
+    boneRestQuat.set(name, node.getWorldQuaternion(new THREE.Quaternion()))
+  }
+  return { bones, restWorld, restLocal, byName, zSign, boneRest, boneAxis, boneRestLocal, boneRestQuat }
 }
 
 /**

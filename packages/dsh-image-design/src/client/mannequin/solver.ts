@@ -154,6 +154,13 @@ export interface SolverHost {
   /** 手部静息系（掌心法向 + 手轴），用于把掌心摆到目标朝向上。 */
   restHandFrame(side: 'Left' | 'Right'): HandFrame
   /**
+   * 骨名 → **绑定姿态的世界朝向**（常量）。
+   *
+   * 腕的局部旋转要乘它（手骨朝向 ↔ 手部解剖系之间有绑定姿态的固定偏移；
+   * 漏掉则手臂离开绑定姿态时腕的世界朝向整体错位 —— 掌心翻体外）。
+   */
+  restBoneQuat(name: string): THREE.Quaternion | undefined
+  /**
    * 手部尺寸：腕→掌心沿手轴的距离（along）、掌面到手轴的距离（offset ≈ 掌厚）。
    *
    * 语义锚点描述的是**接触点**（掌面触点），要换算成腕的位置就得知道这两个量 ✓。
@@ -1665,7 +1672,14 @@ export class PoseSolver {
       const fingersClamped = clampWristPose(fingersOut, foreDir, normal)
       const desired = makeHandFrame(fingersClamped, normal)
       const elbowWorld = parentQuat.clone().multiply(ik.shoulderLocal).multiply(ik.elbowLocal)
-      joints[wJoint] = localQuatToPoseEuler(solveHandOrientation(this.restFrames[side], desired, elbowWorld), zSign)
+      // 腕的局部旋转 = （前臂当前朝向⁻¹ × 期望系）× **手骨绑定朝向**
+      //   后者是「手部解剖系 ↔ 手骨自身朝向」的固定偏移（rig.ts boneRestQuat）：
+      //   漏掉它，手臂离开绑定姿态时（跑姿前臂转 139°）腕的世界朝向整体错一个
+      //   绑定角 ⇒ 掌心翻到体外、手指反折（实机用户反馈「左手向后扭曲」）。
+      const wristLocal = solveHandOrientation(this.restFrames[side], desired, elbowWorld)
+      const restQuat = this.host.restBoneQuat(BONE[side === 'Left' ? 'foreArmL' : 'foreArmR'])
+      if (restQuat !== undefined) wristLocal.multiply(restQuat)
+      joints[wJoint] = localQuatToPoseEuler(wristLocal, zSign)
     }
 
     for (const side of ['Left', 'Right'] as const) {

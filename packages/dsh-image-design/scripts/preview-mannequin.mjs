@@ -30,6 +30,7 @@ const poseId = process.argv[2] ?? 'a-pose'
 const outPath = process.argv[3] ?? '/tmp/mh-preview/mannequin.png'
 const GRID = process.env.GRID === '1'
 const YAW = process.env.YAW ? Number(process.env.YAW) : 0
+const PITCH = process.env.PITCH ? Number(process.env.PITCH) : 0
 const HAND = process.env.HAND !== undefined && process.env.HAND !== '0' && process.env.HAND !== ''
 
 // ── 读 GLB ────────────────────────────────────────────────────────────────
@@ -234,12 +235,16 @@ function makeProjection(cam, W, H, yaw, crop) {
 
 function renderMesh(mesh, cam, W, H, yaw, zbuf, color, proj) {
   const cy = Math.cos(yaw), sy = Math.sin(yaw)
+  // PITCH：绕 X 轴俯仰（正 = 相机抬高俯视），用来复现实机的高机位视角
+  const cp = Math.cos(PITCH), sp = Math.sin(PITCH)
   const v = new Float32Array(cam.length)
   for (let i = 0; i < cam.length / 3; i++) {
     const x = cam[i * 3], y = cam[i * 3 + 1], z = cam[i * 3 + 2]
-    v[i * 3] = x * cy + z * sy
-    v[i * 3 + 1] = y
-    v[i * 3 + 2] = -x * sy + z * cy
+    const y2 = y * cp - z * sp
+    const z2 = y * sp + z * cp
+    v[i * 3] = x * cy + z2 * sy
+    v[i * 3 + 1] = y2
+    v[i * 3 + 2] = -x * sy + z2 * cy
   }
   const { px, py } = proj
   const put = (x, y, z, rgb) => {

@@ -79,6 +79,8 @@ export interface RigFixture {
   /** 绑定姿态（A-pose）下各骨的世界位置快照：测试要读「绑定姿态的坐标」时用它，
    *  别读当前骨位（前面的用例会把姿势改掉，坐标就脏了）。 */
   bindWorld: Map<string, THREE.Vector3>
+  /** 绑定姿态（A-pose）下各骨的**世界朝向**快照（腕的绑定朝向补偿用，常量）。 */
+  bindQuat: Map<string, THREE.Quaternion>
 }
 
 export function loadRigFixture(): RigFixture {
@@ -158,5 +160,8 @@ export function loadRigFixture(): RigFixture {
   root.updateMatrixWorld(true)
   const bindWorld = new Map<string, THREE.Vector3>()
   for (const [name, obj] of byName) bindWorld.set(name, obj.getWorldPosition(new THREE.Vector3()))
-  return { bones, byName, root, position, normal, skinIndex, skinWeight, index, boneList, boneInverses, probe, zSign, bindWorld }
+  // 绑定姿态的世界朝向（加载时刻 = 绑定姿态 ✓，常量）
+  const bindQuat = new Map<string, THREE.Quaternion>()
+  for (const [name, obj] of byName) bindQuat.set(name, obj.getWorldQuaternion(new THREE.Quaternion()))
+  return { bones, byName, root, position, normal, skinIndex, skinWeight, index, boneList, boneInverses, probe, zSign, bindWorld, bindQuat }
 }

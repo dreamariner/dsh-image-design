@@ -47,7 +47,8 @@ export function createSolverHostFixture(fx: RigFixture): SolverHostFixture {
   // boneRestLocal：腕/踝的 twist 轴要查子骨（HandEnd/ToeBase）的局部位置 ✓
   const boneRestLocal = new Map<string, THREE.Vector3>()
   for (const [name, obj] of fx.byName) boneRestLocal.set(name, obj.position.clone())
-  const binding = { bones: fx.bones, zSign, restLocal, boneRestLocal } as unknown as RigBinding
+  const boneRestQuat = new Map<string, THREE.Quaternion>(fx.bindQuat)
+  const binding = { bones: fx.bones, zSign, restLocal, boneRestLocal, boneRestQuat } as unknown as RigBinding
 
   const bindPositions = new Float32Array(fx.position.count * 3)
   const bindNormals = new Float32Array(fx.normal.count * 3)

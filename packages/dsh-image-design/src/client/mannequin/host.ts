@@ -545,6 +545,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
     cloudVerts: () => derived.cloud.verts(),
     cloud: () => derived.cloud,
     restHandFrame: (side) => derived.restHandFrame(side),
+    restBoneQuat: (name) => binding.boneRestQuat?.get(name),
     handMetrics: (side) => derived.handMetrics(side),
     rebind: (positions) => {
       // 同长度就地写入（geom.applyPose 的蒙皮基准同步换新）；否则整体替换

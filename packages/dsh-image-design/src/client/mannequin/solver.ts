@@ -508,7 +508,7 @@ export class PoseSolver {
       if (t === undefined) { this.particles.delete(id); continue }
       const g = this.resolveGoal(id, t)
       if (g === null) continue
-      this.applyGoal(p, g, reset, t.poleHint)
+      this.applyGoal(p, g, reset, t.poleHint, t.upperDir)
     }
     for (const [id, t] of Object.entries(this.targets.effectors) as [EndEffectorId, EndEffectorTarget][]) {
       if (this.particles.has(id)) continue
@@ -551,17 +551,29 @@ export class PoseSolver {
         if (t === undefined) continue
         const g = this.resolveGoal(id, t)
         if (g === null) continue
-        this.applyGoal(p, g, true, t.poleHint)
+        this.applyGoal(p, g, true, t.poleHint, t.upperDir)
       }
     }
   }
 
   /** 目标落到粒子：位置变了就清速度（意图跳变不甩尾）。 */
-  private applyGoal(p: Particle, g: ResolvedGoal, reset: boolean, hint?: 'back' | 'backOut' | 'out' | 'up'): void {
+  private applyGoal(
+    p: Particle,
+    g: ResolvedGoal,
+    reset: boolean,
+    hint?: 'back' | 'backOut' | 'out' | 'up',
+    upperDir?: Vec3 | undefined,
+  ): void {
     // 朝向无条件覆盖（含置空）：目标换了形态就该丢掉旧朝向 ✓
     p.forward = g.forward === null ? null : g.forward.clone()
     p.normal = g.normal === null ? null : g.normal.clone()
     if (hint !== undefined) p.poleHint = hint
+    // 声明式上臂方向也要**跟着预设切换更新**（2026-11-23）：粒子在 A-pose 时创建
+    //   （upperDir = null），切到奔跑预设时若不更新，声明就丢了 ⇒ 实机仍走候选表
+    //   猜肘位 ⇒ 上臂外展 25.7°（离线每次新建求解器所以不复现 ⇒ 离线/实机差）。
+    p.upperDir = upperDir === undefined
+      ? null
+      : new THREE.Vector3(upperDir.x, upperDir.y, upperDir.z).normalize()
     const moved = p.goal.distanceTo(g.pos) > 1e-4
     p.goal.copy(g.pos)
     if (moved || reset) p.vel.set(0, 0, 0)
@@ -758,6 +770,26 @@ export class PoseSolver {
    *
    * 提示（poleHint）只给偏好分，不强制 —— 提示与身体冲突时物理优先 ✓。
    */
+  /**
+   * 臂的 pole 统一入口（2026-11-23）：**声明优先**。
+   *
+   * 预设声明了 upperDir（上臂解剖方向）时，所有路径（主解 / 收回候选 / 方向
+   * 扫掠）都必须用它 —— 早先只在主解用声明，回退路径仍走候选表，于是实机上
+   * 收缩触发时 pole 退回 'back'（横向 0.5）⇒ 上臂外展 25.7°（离线 6°、实机
+   * 25.7° 的差就出在这里）。声明被旁路 = 预设的解剖意图在回退时丢失 ✓
+   */
+  private armPole(
+    side: 'Left' | 'Right',
+    chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
+    target: THREE.Vector3,
+    hint: 'back' | 'backOut' | 'out' | 'up',
+    align: THREE.Vector3 | null,
+    upperDir: THREE.Vector3 | null,
+  ): THREE.Vector3 {
+    if (upperDir !== null) return upperDir.clone()
+    return this.chooseArmPole(side, chain, target, hint, align)
+  }
+
   private chooseArmPole(
     side: 'Left' | 'Right',
     chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
@@ -1007,6 +1039,7 @@ export class PoseSolver {
     target: THREE.Vector3,
     hint: 'back' | 'backOut' | 'out' | 'up',
     chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
+    upperDir: THREE.Vector3 | null = null,
   ): { target: THREE.Vector3; pole: THREE.Vector3; ik: TwoBoneSolution } | null {
     const dirFull = target.clone().sub(shoulderPos)
     const len = dirFull.length()
@@ -1024,7 +1057,7 @@ export class PoseSolver {
       const rotH = dirH.clone().applyAxisAngle(tmpA.set(0, 1, 0), delta * k)
       const candDir = new THREE.Vector3(rotH.x, dirFull.y / len, rotH.z).normalize()
       const cand = shoulderPos.clone().addScaledVector(candDir, len)
-      const candPole = this.chooseArmPole(side, chain, cand, hint)
+      const candPole = this.armPole(side, chain, cand, hint, null, upperDir)
       const candIk = solveTwoBone(chain, cand, candPole)
       // 安全余量：球云略有欠覆盖（p90 半径），留 8mm 缓冲
       const clear = this.armClearance(candIk, cand, shoulderPos)
@@ -1535,9 +1568,7 @@ export class PoseSolver {
       // 声明式上臂方向（2026-11-23）：预设按解剖声明时直接拿它当 pole ——
       // solveTwoBone 的上臂方向 = f·cosα + poleDir·sinα，手位与上臂向几何自洽
       // 时解即声明值 ✓（不再让候选表猜肘位 ⇒ 不再有外展 33° 的鸡翅膀）。
-      let pole = p.upperDir !== null
-        ? p.upperDir.clone()
-        : this.chooseArmPole(side, chain, target, p.poleHint, align)
+      let pole = this.armPole(side, chain, target, p.poleHint, align, p.upperDir)
       let ik: TwoBoneSolution = solveTwoBone(chain, target, pole)
       // 手臂要穿过身体时把目标收回来 / 拐到同侧：真实的手臂会「撞到胸口就滑不动」✓
       // （不处理的话 IK 只能让上臂从躯干里穿过去 —— 实测插进胸口 112mm）。
@@ -1569,7 +1600,7 @@ export class PoseSolver {
         const dir = target.clone().sub(shoulderPos)
         for (const t of [0.85, 0.7, 0.55, 0.4]) {
           const shrunk = shoulderPos.clone().addScaledVector(dir, t)
-          const candPole = this.chooseArmPole(side, chain, shrunk, p.poleHint)
+          const candPole = this.armPole(side, chain, shrunk, p.poleHint, null, p.upperDir)
           const candIk = solveTwoBone(chain, shrunk, candPole)
           const clear = this.armClearance(candIk, shrunk, shoulderPos)
           if (clear > bestClear) {
@@ -1587,7 +1618,7 @@ export class PoseSolver {
           }
         }
         if (!resolved) {
-          const swept = this.sweepTargetToSide(side, shoulderPos, target, p.poleHint, chain)
+          const swept = this.sweepTargetToSide(side, shoulderPos, target, p.poleHint, chain, p.upperDir)
           if (swept !== null) {
             target = swept.target
             pole = swept.pole

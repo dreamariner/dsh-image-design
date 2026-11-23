@@ -69,6 +69,18 @@ export interface EndEffectorTarget {
    *  · 'up'：肘朝上（手举高时用）
    */
   poleHint?: 'back' | 'backOut' | 'out' | 'up'
+  /**
+   * **声明式上臂方向**（模型空间，肩→肘）：预设按解剖声明，肘位不再由求解器猜。
+   *
+   * 为什么加（2026-11-23）：跑者摆臂原来靠「手位 + pole 提示」让求解器反推肘位，
+   * 而 pole 候选的横向分量（back 0.5 / backOut 0.6）与竖直成 ~30° → 上臂外展
+   * 33°（实机实测 upper x ±0.51~0.57）= 肘像鸡翅膀张开，用户连报「扭曲」。
+   * 更糟的是我曾把「已外展的解」当意图基准写回 forward（循环论证），把外展固化。
+   * 声明式：作者给解剖值（上臂前/后下 25~35°、外展 6°），手位按几何自洽算出
+   *   （肩 + 上臂长·上臂向 + 前臂长·前臂向），IK 解即声明值（pole = 上臂向时
+   *   solveTwoBone 的上臂方向 = 声明值，几何自洽下逐位成立 ✓）。
+   */
+  upperDir?: Vec3
 }
 
 /** 目标解析结果：末端（腕/踝）的目标点 + 期望朝向。 */
@@ -312,6 +324,8 @@ interface Particle {
   normal: THREE.Vector3 | null
   /** 肘的朝向提示。 */
   poleHint: 'back' | 'backOut' | 'out' | 'up'
+  /** 声明式上臂方向（模型空间）：预设按解剖声明时给出，肘位不再猜。 */
+  upperDir: THREE.Vector3 | null
   mass: number
   stiffness: number
   friction: number
@@ -511,6 +525,9 @@ export class PoseSolver {
         forward: g.forward?.clone() ?? null,
         normal: g.normal?.clone() ?? null,
         poleHint: t.poleHint ?? 'back',
+        upperDir: t.upperDir !== undefined
+          ? new THREE.Vector3(t.upperDir.x, t.upperDir.y, t.upperDir.z).normalize()
+          : null,
         mass: isHand ? this.cfg.handMass : this.cfg.footMass,
         stiffness: isHand ? this.cfg.handStiffness : this.cfg.footStiffness,
         friction: this.cfg.friction,
@@ -1515,7 +1532,12 @@ export class PoseSolver {
       //   「前臂与手掌同向」规则对自由摆臂同样成立）✓。无 forward 的目标
       //   p.forward 为 null → align null → 原评分路径，行为不变 ✓
       const align = p.forward ?? null
-      let pole = this.chooseArmPole(side, chain, target, p.poleHint, align)
+      // 声明式上臂方向（2026-11-23）：预设按解剖声明时直接拿它当 pole ——
+      // solveTwoBone 的上臂方向 = f·cosα + poleDir·sinα，手位与上臂向几何自洽
+      // 时解即声明值 ✓（不再让候选表猜肘位 ⇒ 不再有外展 33° 的鸡翅膀）。
+      let pole = p.upperDir !== null
+        ? p.upperDir.clone()
+        : this.chooseArmPole(side, chain, target, p.poleHint, align)
       let ik: TwoBoneSolution = solveTwoBone(chain, target, pole)
       // 手臂要穿过身体时把目标收回来 / 拐到同侧：真实的手臂会「撞到胸口就滑不动」✓
       // （不处理的话 IK 只能让上臂从躯干里穿过去 —— 实测插进胸口 112mm）。

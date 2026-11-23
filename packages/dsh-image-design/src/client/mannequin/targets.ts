@@ -38,6 +38,10 @@ export interface BodyMetrics {
   hipHalf: number
   /** 肩→腕（臂长，两段骨长之和）。 */
   armLen: number
+  /** 上臂长（肩→肘）：声明式摆臂要按段长算手位。 */
+  upperArmLen: number
+  /** 前臂长（肘→腕）：同上。 */
+  foreArmLen: number
   /** 大腿长（髋→膝）。 */
   thighLen: number
   /** 小腿长（膝→踝）。 */
@@ -87,6 +91,8 @@ export function computeBodyMetrics(boneAt: (name: string) => THREE.Vector3): Bod
     shoulderHalf: Math.abs(shL.x),
     hipHalf: Math.abs(hipL.x),
     armLen: dist(shL, elL) + dist(elL, wrL),
+    upperArmLen: dist(shL, elL),
+    foreArmLen: dist(elL, wrL),
     thighLen: dist(hipL, kneeL),
     shinLen: dist(kneeL, ankL),
     ankleHeight: ankL.y - groundY,
@@ -186,11 +192,11 @@ function stand(m: BodyMetrics): PoseTargets {
     root: { x: 0, y: m.hipsY, z: 0 },
     effectors: {
       ...standFeet(m),
-      // 指尖不写死朝地（2026-11-19 实机）：写死的世界方向会跟摆臂/垂臂的前臂
-      // 打架 —— run 前臂指向前外、手背板被硬折 30~45° 指地，腕上看就是「折断」。
-      // 指尖顺前臂延伸（缺省 foreDir）+ 掌心虎口朝前 = 真人松垂的手 ✓
-      handL: { ...swingingHand(m, 'L'), normal: hangingPalm('L') },
-      handR: { ...swingingHand(m, 'R'), normal: hangingPalm('R') },
+      // 垂手（解剖声明式，2026-11-23）：上臂近乎垂直（前后倾 2°、外展 7°），
+      // 前臂垂下略前（6°），手落在髋高腿侧。旧路径靠 pole 提示猜肘位 ⇒ 上臂
+      // 外展 26°（实测）= 手臂贴着身体却向外张着，不是垂手。
+      handL: declareArm(m, 'L', 2, { x: 0, y: -0.995, z: 0.1 }, 7),
+      handR: declareArm(m, 'R', 2, { x: 0, y: -0.995, z: 0.1 }, 7),
     },
   }
 }
@@ -215,9 +221,53 @@ function walk(m: BodyMetrics): PoseTargets {
     effectors: {
       footL: { pos: { x: m.hipHalf, y: m.groundY + m.ankleHeight + 0.03, z: legLen * 0.3 }, pitchDeg: -9 },
       footR: { pos: { x: -m.hipHalf, y: m.groundY + m.ankleHeight + 0.13, z: -legLen * 0.26 }, pitchDeg: 29 },
-      handL: { ...swingingHand(m, 'L', -m.armLen * 0.06), normal: hangingPalm('L') },
-      handR: { ...swingingHand(m, 'R', m.armLen * 0.06), normal: hangingPalm('R') },
+      // 走臂（解剖声明式）：上臂近乎垂直、前后倾 ±8°，前臂垂下随摆 ±8°。
+      // 旧路径实测外展 28°（鸡翅膀同源）。
+      handL: declareArm(m, 'L', -8, { x: 0, y: -0.99, z: -0.14 }, 7),
+      handR: declareArm(m, 'R', 8, { x: 0, y: -0.99, z: 0.14 }, 7),
     },
+  }
+}
+
+/**
+ * 跑者摆臂（解剖声明式）：上臂按声明方向，前臂水平前后，腕顺前臂。
+ *
+ * @param upperDeg 上臂偏离竖直的角度（正 = 前摆，负 = 后摆）
+ * @param foreZ 前臂方向（+1 = 向前，−1 = 向后）
+ */
+function declareArm(
+  m: BodyMetrics,
+  side: 'L' | 'R',
+  upperTiltDeg: number,
+  foreDir: Vec3,
+  upperAbductDeg = 6,
+): {
+  pos: Vec3
+  upperDir: Vec3
+  normal: Vec3
+} {
+  const s = side === 'L' ? 1 : -1
+  const t = (upperTiltDeg * Math.PI) / 180
+  // 上臂：偏离竖直 upperTiltDeg（正 = 前），外展 upperAbductDeg（跑/走：肘贴身 6~7°）
+  const upper = new THREE.Vector3(
+    s * Math.sin((upperAbductDeg * Math.PI) / 180),
+    -Math.cos(t),
+    Math.sin(t),
+  ).normalize()
+  // 前臂 = **水平**前后（跑者经典剪影：上臂近乎垂落夹肘、前臂水平、手在腰高
+  // 前后摆）。上臂前后倾 15° ⇒ 肘屈 ≈ 75°（跑者中段摆动的真实肘角 75~90° ✓）。
+  // ⚠ 别把前臂取成「与上臂垂直」：那会让前臂朝上 25~39°，手举到胸口，
+  //   看着像举手而不是摆臂（实测渲染如此）。
+  const fore = new THREE.Vector3(foreDir.x, foreDir.y, foreDir.z).normalize()
+  const sh = new THREE.Vector3(s * m.shoulderHalf, m.groundY + m.shoulderHeight, 0)
+  const pos = sh
+    .clone()
+    .addScaledVector(upper, m.upperArmLen)
+    .addScaledVector(fore, m.foreArmLen)
+  return {
+    pos: { x: pos.x, y: pos.y, z: pos.z },
+    upperDir: { x: upper.x, y: upper.y, z: upper.z },
+    normal: hangingPalm(side),
   }
 }
 
@@ -264,14 +314,17 @@ function run(m: BodyMetrics): PoseTargets {
       //     原值 'back' 让肘掉到线下 → 前臂斜向外 ✗；
       //   · forward = 指尖方向意图：前摆向前、后摆向后下（腕不再用极端欧拉
       //     代偿掌向，实测腕 z 欧拉 2.71 rad ≈ 155°）✓
-      // 指尖向 = **顺前臂延伸**（2026-11-23 三修）：直向前的 world 意图无视解出
-      // 的前臂方向 —— 后摆前臂带外侧分量（x −0.49），直向前的意图硬压出 30° 腕折
-      // （侧视「手耙下去」，用户实机再反馈）。回退 005 缺省（无 forward）又会让
-      // 臂方向回归（chooseArmPole 的对齐评分靠它承重，实测前臂 y −0.18→−0.49）。
-      // 终案：按诊断实测的前臂方向给 forward（离线解一次量一次，构建期常数），
-      // 臂向保持 + 腕折 ~8°。
-      handL: armHand('L', 0.055, 0.55, -m.armLen * 0.45, 'backOut', { x: -0.45, y: -0.18, z: -0.87 }),
-      handR: armHand('R', 0.055, 0.46, m.armLen * 0.36, 'back', { x: 0.20, y: 0.05, z: 0.98 }),
+      // 摆臂 = **解剖声明式**（2026-11-23 四修，用户连报「手臂扭曲、越改越糟」）：
+      //   上臂方向按跑者解剖声明（后摆臂后下 25°、前摆臂前下 35°、外展 6°），
+      //   前臂水平前后，腕顺前臂（零折）。手位按几何自洽算出：
+      //     手 = 肩 + 上臂长·上臂向 + 前臂长·前臂向
+      //   于是 IK 解即声明值（pole = 上臂向 ⇒ solveTwoBone 上臂方向 = 声明值）。
+      //   为什么必须声明式：原来靠「手位 + pole 提示」让求解器反推肘位，pole 候选
+      //   的横向分量（back 0.5 / backOut 0.6）与竖直成 ~30° ⇒ 上臂外展 33°
+      //   （实机实测 upper x ±0.51~0.57）= 肘像鸡翅膀张开；我上一轮还把「已外展的
+      //   解」当意图基准写回 forward（循环论证），把外展固化进了预设。
+      handL: declareArm(m, 'L', -15, { x: 0, y: 0, z: -1 }),
+      handR: declareArm(m, 'R', 15, { x: 0, y: 0, z: 1 }),
     },
   }
 }

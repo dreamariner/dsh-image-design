@@ -122,3 +122,31 @@ export function localQuatToPoseEuler(q: THREE.Quaternion, zSign: number): { x: n
   const e = new THREE.Euler().setFromQuaternion(q, 'XYZ')
   return { x: e.x, y: e.y, z: e.z / zSign }
 }
+
+/**
+ * swing-twist 分解：把一个旋转拆成「绕 axis 的 twist」+「其余 swing」。
+ *
+ * 用途（2026-11-23）：腕的局部旋转要区分**屈伸/偏折**（人腕有）与**轴向滚转**
+ * （人腕没有 —— 那是前臂的旋前/旋后）。不拆开就分不清「腕屈多了」和「腕在拧」。
+ *
+ * @param q 待分解的旋转（局部系）
+ * @param axis 扭转轴（局部系里的单位向量）
+ */
+export function swingTwist(q: THREE.Quaternion, axis: THREE.Vector3): {
+  swing: THREE.Quaternion
+  twist: THREE.Quaternion
+  /** twist 的带符号角度（度）：绕 axis，正 = 右手法则。 */
+  twistDeg: number
+} {
+  // 四元数 q 与 −q 是同一个旋转：先规整到 w ≥ 0，角度才落在 (−180°,180°]。
+  const src = q.w < 0
+    ? new THREE.Quaternion(-q.x, -q.y, -q.z, -q.w)
+    : q.clone()
+  const d = axis.dot(new THREE.Vector3(src.x, src.y, src.z))
+  let twist = new THREE.Quaternion(axis.x * d, axis.y * d, axis.z * d, src.w)
+  if (twist.lengthSq() < 1e-12) twist = new THREE.Quaternion(0, 0, 0, 1)
+  else twist.normalize()
+  const swing = src.multiply(twist.clone().invert())
+  const twistDeg = (2 * Math.atan2(d, src.w) * 180) / Math.PI
+  return { swing, twist, twistDeg }
+}

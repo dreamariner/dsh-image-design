@@ -20,6 +20,7 @@ import { parseMorphAssets, BODY_GLB_FILE, MORPH_BIN_FILE, MORPH_MANIFEST_FILE, t
 import { applyPreciseShape, writePositionToGeometry, type PreciseBodyParams } from './shape3.ts'
 import { accumulateCorrective, bakeCorrective, ELBOW_CORRECTIVE_SPECS, KNEE_CORRECTIVE_SPECS, type CorrectiveAngleCtx, type CorrectiveData, type CorrectiveInput } from './corrective.ts'
 import { buildSuit, applySuitDeform, SUIT_COLOR, SUIT_ROUGHNESS, type SuitBuild } from './suit.ts'
+import { computeFingerCurl, type HandCurl } from './handrelax.ts'
 import { PoseSolver, type EndEffectorId, type PoseTargets, type Vec3 } from './solver.ts'
 import { createSolverHost, type MannequinGeometry } from './host.ts'
 import { computeBodyMetrics, poseTargets as presetTargets, type BodyMetrics } from './targets.ts'
@@ -167,6 +168,14 @@ export function createViewer(
   let lastRebindKey = ''
   /** 解剖矫正层（009 Phase 2）：bind 变化后重烘焙，姿势变化时叠加到 base 上。 */
   let correctiveData: CorrectiveData | null = null
+  /**
+   * 手指卷曲位移场（bind 空间；只给**自由手**叠，理由见 handrelax.ts）。
+   *
+   * HM08 的四指伸直且张开，rig 无指骨 ⇒ 手像耙子（用户：「哪个人的手可以这样
+   * 扭曲」）。这一层把四指向掌心侧卷成放松的手；锚在面上的手（坐/跪的手搭
+   * 大腿）不卷 —— 指尖本来就贴面，再卷会扎进腿面并推翻那个临界接触 ✓。
+   */
+  let fingerCurl: Map<'Left' | 'Right', HandCurl> | null = null
   /** 形变后的 bind base（米）：矫正位移的叠加基准（applyBody 每次刷新）。 */
   let corrBaseM: Float32Array | null = null
   const correctiveOverlay = new Map<number, THREE.Vector3>()
@@ -256,6 +265,8 @@ export function createViewer(
     skinMesh.geometry.computeBoundingSphere()
     // 3.1) 矫正层的叠加基准刷新（base 变了，位移场要重烘焙）
     corrBaseM = new Float32Array(skinMesh.geometry.getAttribute('position').array as Float32Array)
+    // 3.15) 手指卷曲场重算（morph 改了 bind 位置 ⇒ 手形变了 ⇒ 场要跟着重算）
+    refreshFingerCurl()
     bakeCorrectives()
     // 3.5) 紧身衣壳重建：布料贴合形变后的新体形（性别/罩杯/胖瘦 morph 后跟随）
     if (suitBuild !== null && suitMesh !== null) {
@@ -290,6 +301,37 @@ export function createViewer(
     refreshPoseHeight()
     applyCamera()
     dirty = true
+  }
+
+  /**
+   * 重算手指卷曲位移场（bind 位置变了（体型 morph）就要重算 ✓）。
+   *
+   * 只算场不落地：叠不叠由当前姿势决定（自由手卷、锚在面上的手不卷）——
+   * 落在 applyCorrectiveOverlay 里，与矫正层同构 ✓。
+   */
+  const refreshFingerCurl = (): void => {
+    if (skinMesh === null || binding === null) return
+    const b = binding
+    const geom = skinMesh.geometry
+    const posAttr = geom.getAttribute('position') as THREE.BufferAttribute
+    const idxAttr = geom.getAttribute('skinIndex') as THREE.BufferAttribute
+    const wAttr = geom.getAttribute('skinWeight') as THREE.BufferAttribute
+    const bones = skinMesh.skeleton.bones
+    fingerCurl = computeFingerCurl({
+      position: posAttr.array as Float32Array,
+      vertexCount: posAttr.count,
+      dominantBoneOf: (vi: number) => {
+        let bw = 0, bj = 0
+        for (let k = 0; k < 4; k++) {
+          const w = wAttr.getComponent(vi, k)
+          if (w > bw) { bw = w; bj = idxAttr.getComponent(vi, k) }
+        }
+        return bones[bj]?.name ?? ''
+      },
+      boneRest: (name: string) => b.boneRest.get(name),
+    })
+    const n = [...fingerCurl.values()].reduce((a, c) => a + c.delta.size, 0)
+    console.info(`[mannequin] 手指卷曲场：${n} 顶点`)
   }
 
   /**
@@ -365,6 +407,19 @@ export function createViewer(
       bonePos: (name) => b.byName.get(name)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3(),
     }
     accumulateCorrective(correctiveData, correctiveOverlay, ctx)
+    // 手指卷曲：自由手才叠（锚在面上的手不卷，否则指尖扎面）。
+    if (fingerCurl !== null) {
+      for (const [side, curl] of fingerCurl) {
+        const id = side === 'Left' ? 'handL' : 'handR'
+        const t = currentTargets?.effectors?.[id]
+        if (t !== undefined && t.anchor !== undefined) continue
+        for (const [i, d] of curl.delta) {
+          const prev = correctiveOverlay.get(i)
+          if (prev === undefined) correctiveOverlay.set(i, d.clone())
+          else prev.add(d)
+        }
+      }
+    }
     const attr = skinMesh.geometry.getAttribute('position') as THREE.BufferAttribute
     const arr = attr.array as Float32Array
     const wrote = correctiveApplied.length > 0
@@ -462,6 +517,13 @@ export function createViewer(
           }
         }
         binding = bindRig(model)
+
+        // ── 手指卷曲场（bind 空间位移，2026-11-23）──────────────────────────
+        // HM08 的四指**伸直且张开**（指间 25~35°、指尖横距 7cm），rig 里没有指骨
+        // ⇒ 腕怎么转，手指都是一把耙子（用户实机：「哪个人的手可以这样扭曲」）。
+        // 这里算出「把四指向掌心侧卷」的 bind 空间位移场（不碰资产二进制、不改
+        // 蒙皮）；真正叠不叠由姿势决定（自由手卷、锚在面上的手不卷）✓。
+        refreshFingerCurl()
 
         // ── 物理求解宿主（issue 005）──
         // 模型**局部空间**（holder 的缩放/落地位移都被 modelInv 消掉），

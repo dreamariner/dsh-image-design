@@ -139,6 +139,25 @@ function skinMesh(positions, skinIndex, skinWeight, poseTable, rootOffset) {
 
 // ── 紧身衣壳（复用运行时 buildSuit）────────────────────────────────────────
 const boneList = jointNodes.map((n) => ({ name: n.getName() }))
+// 手指卷曲场（bind 空间位移；与运行时同源）：只算场，叠不叠由姿势决定
+const { computeFingerCurl } = await import('../src/client/mannequin/handrelax.ts')
+const fingerCurl = computeFingerCurl({
+  position: pos,
+  vertexCount: pos.length / 3,
+  dominantBoneOf: (vi) => {
+    let bw = 0, bj = 0
+    for (let k = 0; k < 4; k++) {
+      const w = weights[vi * 4 + k]
+      if (w > bw) { bw = w; bj = joints[vi * 4 + k] }
+    }
+    return jointNodes[bj].getName()
+  },
+  boneRest: (name) => {
+    const w = bindWorld.get(name)
+    return w === undefined ? undefined : new THREE.Vector3(w[0], w[1], w[2])
+  },
+}, { curlDeg: process.env.FINGERCURL === undefined ? 30 : Number(process.env.FINGERCURL) })
+console.log(`[handrelax] 卷曲场 ${[...fingerCurl.values()].reduce((a, c) => a + c.delta.size, 0)} 顶点`)
 const neckY = bindWorld.get('mixamorigNeck')?.[1] ?? 1.4
 const hipY = bindWorld.get('mixamorigLeftUpLeg')?.[1] ?? 0.9
 const kneeY = bindWorld.get('mixamorigLeftLeg')?.[1] ?? 0.5
@@ -205,9 +224,18 @@ function bindWithCorrective(table, rootOffset) {
     }
     console.log(`[corr] ${corr.size} 顶点 max ${max.toFixed(1)}mm @v${maxVi} bind=(${pos[maxVi*3].toFixed(2)},${pos[maxVi*3+1].toFixed(2)},${pos[maxVi*3+2].toFixed(2)}) 主骨=${jointNodes[bj].getName()} w=${bw.toFixed(2)} d=(${corr.get(maxVi).x.toFixed(2)},${corr.get(maxVi).y.toFixed(2)},${corr.get(maxVi).z.toFixed(2)})`)
   }
+  // 手指卷曲：自由手才叠（锚在面上的手不卷，否则指尖扎面）—— 与运行时同口径 ✓
   const out = Float32Array.from(pos)
   for (const [vi, d] of corr) {
     out[vi * 3] += d.x; out[vi * 3 + 1] += d.y; out[vi * 3 + 2] += d.z
+  }
+  const eff = poseTargets(poseId, bodyMetrics)?.effectors ?? {}
+  for (const [side, curl] of fingerCurl) {
+    const id = side === 'Left' ? 'handL' : 'handR'
+    if (eff[id]?.anchor !== undefined) continue
+    for (const [vi, d] of curl.delta) {
+      out[vi * 3] += d.x; out[vi * 3 + 1] += d.y; out[vi * 3 + 2] += d.z
+    }
   }
   return out
 }

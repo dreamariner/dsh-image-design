@@ -20,7 +20,7 @@ import { BONE, JOINT_NAMES } from './body.ts'
 import { JOINT_BONES, JOINT_CHILD, type RigBinding } from './rig.ts'
 import type { JointRotations } from './poses.ts'
 import {
-  solveTwoBone, solveHandOrientation, makeHandFrame, localQuatToPoseEuler,
+  solveTwoBone, solveHandOrientation, makeHandFrame, localQuatToPoseEuler, swingTwist,
   type HandFrame, type TwoBoneSolution,
 } from './ik.ts'
 import type { EllipsoidSegment } from './contact.ts'
@@ -311,6 +311,15 @@ export const WRIST_LIMITS = {
    * ≤ 25°，45° 只在极端意图下兜底 ✓。
    */
   totalMaxDeg: 45,
+  /**
+   * 前臂**旋前/旋后**上限（度）：掌心朝向该转的是前臂的轴，不是腕。
+   *
+   * 人腕没有轴向滚转自由度（那是前臂的旋前/旋后，解剖上限 ~80~90°）。求解器
+   * 过去把「掌心朝向与静息朝向的差」全塞进腕 ⇒ 腕绕前臂轴拧几十度 = 手拧成
+   * 耙子（2026-11-23 用户：「哪个人的手可以这样扭曲」）。现在这笔滚转搬到
+   * 前臂骨（elbow 局部四元数里绕自身轴的那一段），腕只留屈伸/偏折 ✓。
+   */
+  forearmPronationMaxDeg: 85,
 }
 
 interface Particle {
@@ -1679,7 +1688,43 @@ export class PoseSolver {
       const wristLocal = solveHandOrientation(this.restFrames[side], desired, elbowWorld)
       const restQuat = this.host.restBoneQuat(BONE[side === 'Left' ? 'foreArmL' : 'foreArmR'])
       if (restQuat !== undefined) wristLocal.multiply(restQuat)
-      joints[wJoint] = localQuatToPoseEuler(wristLocal, zSign)
+      // ── 腕的轴向滚转搬到前臂（解剖修正，2026-11-23）────────────────────
+      //
+      // 人腕**没有**轴向滚转自由度：掌心朝向的改变靠前臂的旋前/旋后。求解器
+      // 过去把「掌心朝向 vs 静息朝向」的差全塞进腕 ⇒ 后摆手腕绕前臂轴拧 20°+
+      // （t-pose 更是 80°）= 手拧成耙子（用户 2026-11-23：「哪个人的手可以这样
+      // 扭曲，你告诉我」）。本 rig 的前臂骨能绕自身轴转 ⇒ 把这笔滚转搬到前臂：
+      //   · 手的**最终世界朝向不变**（掌心照旧朝向意图，碰撞/指尖避让不变），
+      //   · 手相对前臂只剩屈伸/偏折（人腕真有的自由度）⇒ 手不再被拧 ✓。
+      //
+      // 代数（F = 前臂世界朝向、W = 腕局部、H = 手世界朝向 = F·W）：
+      //   R = H·F⁻¹ = F·W·F⁻¹，绕**前臂世界轴**分解出 twist（= 滚转）
+      //   twistWorld = 绕该轴的旋前/旋后（角度截到解剖上限 85°）
+      //   F' = twistWorld·F（前臂在世界系里绕自身轴转 ⇒ 轴向不变 ✓）
+      //   腕局部 W' = twistLocal⁻¹·W（twistLocal = F⁻¹·twistWorld·F = 同一段
+      //     滚转在前臂局部系里的写法）⇒ 腕里不再有滚转，只剩屈伸/偏折 ✓
+      //   校验：F'·W' = twistWorld·F·twistLocal⁻¹·W = twistWorld·F·F⁻¹·twistWorld⁻¹·F·W = F·W = H ✓
+      {
+        const R = elbowWorld.clone().multiply(wristLocal).multiply(elbowWorld.clone().invert())
+        const { twistDeg } = swingTwist(R, foreDir)
+        const capped = THREE.MathUtils.clamp(
+          twistDeg,
+          -WRIST_LIMITS.forearmPronationMaxDeg,
+          WRIST_LIMITS.forearmPronationMaxDeg,
+        )
+        const twistWorld = new THREE.Quaternion().setFromAxisAngle(
+          foreDir,
+          (capped * Math.PI) / 180,
+        )
+        // 前臂：世界系里绕自身轴转（放在屈肘之后 ⇒ 轴向不变）
+        const shoulderWorld = parentQuat.clone().multiply(ik.shoulderLocal)
+        const qShoulder = shoulderWorld.clone().invert().multiply(twistWorld).multiply(shoulderWorld)
+        ik.elbowLocal.premultiply(qShoulder)
+        joints[eJoint] = localQuatToPoseEuler(ik.elbowLocal, zSign)
+        // 腕：同一段滚转在前臂局部系里扣掉（余下的只是屈伸/偏折）
+        const twistLocal = elbowWorld.clone().invert().multiply(twistWorld).multiply(elbowWorld)
+        joints[wJoint] = localQuatToPoseEuler(twistLocal.clone().invert().multiply(wristLocal), zSign)
+      }
     }
 
     for (const side of ['Left', 'Right'] as const) {

@@ -35,14 +35,26 @@ export interface PoseContact {
 }
 
 /** 蒙皮后整身顶点世界坐标。 */
-export function skinPositions(fx: RigFixture, joints: ReturnType<typeof poseJoints>): Float32Array {
+/**
+ * 蒙皮（bind 位置 → 姿势后的世界位置）。
+ *
+ * @param offsets 可选的 bind 空间位移（顶点 → 偏移）：手指卷曲层用 ✓
+ */
+export function skinPositions(
+  fx: RigFixture,
+  joints: ReturnType<typeof poseJoints>,
+  offsets?: Map<number, THREE.Vector3>,
+): Float32Array {
   applyRigPose({ bones: fx.bones, zSign: fx.zSign } as unknown as RigBinding, joints)
   fx.root.updateMatrixWorld(true)
   const m = new THREE.Matrix4()
   const v = new THREE.Vector3()
   const out = new Float32Array(fx.position.count * 3)
   for (let i = 0; i < fx.position.count; i++) {
-    const px = fx.position.getX(i), py = fx.position.getY(i), pz = fx.position.getZ(i)
+    const off = offsets?.get(i)
+    const px = fx.position.getX(i) + (off?.x ?? 0)
+    const py = fx.position.getY(i) + (off?.y ?? 0)
+    const pz = fx.position.getZ(i) + (off?.z ?? 0)
     let x = 0, y = 0, z = 0
     for (let k = 0; k < 4; k++) {
       const w = fx.skinWeight.getComponent(i, k)
@@ -88,8 +100,12 @@ export function poseContact(fx: RigFixture, poseId: string): PoseContact {
 }
 
 /** 任意关节表下手臂相对躯干/腿的穿模情况（求解器输出的姿势也走这条判据 ✓）。 */
-export function poseContactJoints(fx: RigFixture, joints: JointRotations): PoseContact {
-  const posed = skinPositions(fx, joints)
+export function poseContactJoints(
+  fx: RigFixture,
+  joints: JointRotations,
+  offsets?: Map<number, THREE.Vector3>,
+): PoseContact {
+  const posed = skinPositions(fx, joints, offsets)
   const bindNormals = new Float32Array(fx.position.count * 3)
   for (let i = 0; i < fx.position.count; i++) {
     bindNormals[i * 3] = fx.normal.getX(i)

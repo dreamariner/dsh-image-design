@@ -139,25 +139,6 @@ function skinMesh(positions, skinIndex, skinWeight, poseTable, rootOffset) {
 
 // ── 紧身衣壳（复用运行时 buildSuit）────────────────────────────────────────
 const boneList = jointNodes.map((n) => ({ name: n.getName() }))
-// 手指卷曲场（bind 空间位移；与运行时同源）：只算场，叠不叠由姿势决定
-const { computeFingerCurl } = await import('../src/client/mannequin/handrelax.ts')
-const fingerCurl = computeFingerCurl({
-  position: pos,
-  vertexCount: pos.length / 3,
-  dominantBoneOf: (vi) => {
-    let bw = 0, bj = 0
-    for (let k = 0; k < 4; k++) {
-      const w = weights[vi * 4 + k]
-      if (w > bw) { bw = w; bj = joints[vi * 4 + k] }
-    }
-    return jointNodes[bj].getName()
-  },
-  boneRest: (name) => {
-    const w = bindWorld.get(name)
-    return w === undefined ? undefined : new THREE.Vector3(w[0], w[1], w[2])
-  },
-}, { curlDeg: process.env.FINGERCURL === undefined ? 30 : Number(process.env.FINGERCURL) })
-console.log(`[handrelax] 卷曲场 ${[...fingerCurl.values()].reduce((a, c) => a + c.delta.size, 0)} 顶点`)
 const neckY = bindWorld.get('mixamorigNeck')?.[1] ?? 1.4
 const hipY = bindWorld.get('mixamorigLeftUpLeg')?.[1] ?? 0.9
 const kneeY = bindWorld.get('mixamorigLeftLeg')?.[1] ?? 0.5
@@ -332,6 +313,27 @@ function renderMesh(mesh, cam, W, H, yaw, zbuf, color, proj) {
  */
 const rigFixture = loadRigFixture()
 const solverHost = createSolverHostFixture(rigFixture).host
+
+// 手指卷曲场（bind 空间位移；与运行时同源）：只算场，叠不叠由姿势决定
+const { computeFingerCurl } = await import('../src/client/mannequin/handrelax.ts')
+const fingerCurl = computeFingerCurl({
+  position: pos,
+  vertexCount: pos.length / 3,
+  dominantBoneOf: (vi) => {
+    let bw = 0, bj = 0
+    for (let k = 0; k < 4; k++) {
+      const w = weights[vi * 4 + k]
+      if (w > bw) { bw = w; bj = joints[vi * 4 + k] }
+    }
+    return jointNodes[bj].getName()
+  },
+  boneRest: (name) => {
+    const w = bindWorld.get(name)
+    return w === undefined ? undefined : new THREE.Vector3(w[0], w[1], w[2])
+  },
+  palmNormalOf: (side) => solverHost.restHandFrame(side).normal.clone(),
+}, { curlDeg: process.env.FINGERCURL === undefined ? 30 : Number(process.env.FINGERCURL) })
+console.log(`[handrelax] 卷曲场 ${[...fingerCurl.values()].reduce((a, c) => a + c.delta.size, 0)} 顶点`)
 const bodyMetrics = computeBodyMetrics(
   (n) => rigFixture.byName.get(n)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3())
 

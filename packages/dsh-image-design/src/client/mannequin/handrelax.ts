@@ -36,6 +36,16 @@ export interface HandRelaxInput {
   dominantBoneOf: (vi: number) => string
   /** 骨的 bind 世界位置。 */
   boneRest: (name: string) => THREE.Vector3 | undefined
+  /**
+   * 掌心法向（宿主静息系 handrelax 之外的事实源）。
+   *
+   * **卷曲方向必须跟着掌心走**（2026-11-23 实测教训）：卷曲方向若自己从几何估
+   * （指尖质心 − 指根质心的垂向分量），会被**拇指**带偏（实测点积只有 −0.37）⇒
+   * 卷到掌心背面 ⇒ host.restHandFrame 的掌向符号整个翻面（点积 −0.996）⇒ 求解器
+   * 为了凑掌心朝向把腕**拧 180°**（用户：「哪个人的手可以这样扭曲」）✗✗。
+   * 所以方向直接取宿主的掌心法向 ✓（同一个事实源，不会互相打架）。
+   */
+  palmNormalOf: (side: 'Left' | 'Right') => THREE.Vector3 | undefined
 }
 
 export interface HandRelaxOptions {
@@ -95,24 +105,22 @@ export function computeFingerCurl(
 
     // 指尖带 / 指根带（按距离分位，够稳且不依赖连通分量）
     const tipBand = verts.filter((vi) => distOf(vi) > handLen * 0.78)
-    const rootBand = verts.filter((vi) => {
-      const d = distOf(vi)
-      return d > handLen * 0.42 && d < handLen * 0.6
-    })
-    if (tipBand.length < 10 || rootBand.length < 10) continue
+    if (tipBand.length < 10) continue
     const centroid = (band: number[]) => {
       const c = new THREE.Vector3()
       for (const vi of band) c.add(pOf(vi))
       return c.multiplyScalar(1 / band.length)
     }
     const tipsC = centroid(tipBand)
-    const rootsC = centroid(rootBand)
 
     // 手轴 A（腕 → 指尖质心）
     const A = tipsC.clone().sub(wrist).normalize()
-    // 卷曲方向 N：指尖质心相对指根质心的垂直分量（= 手指本来就朝掌心侧偏的方向）
-    const delta = tipsC.clone().sub(rootsC)
-    const N = delta.clone().addScaledVector(A, -delta.dot(A))
+    // 卷曲方向 N = **宿主的掌心法向**（去掉沿手轴的分量）✓
+    //   不能自己从几何估：指尖质心 − 指根质心会被拇指带偏（实测点积 −0.37）⇒
+    //   卷到掌心背面 ⇒ 掌向符号翻面 ⇒ 求解器把腕拧 180°（用户投诉的那个）✗
+    const palm = input.palmNormalOf(side)
+    if (palm === undefined) continue
+    const N = palm.clone().addScaledVector(A, -palm.dot(A))
     if (N.lengthSq() < 1e-8) continue
     N.normalize()
     // 掌宽轴 U = A × N（旋转轴方向：垂直于手轴与卷向）

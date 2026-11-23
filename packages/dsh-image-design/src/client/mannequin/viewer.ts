@@ -329,6 +329,8 @@ export function createViewer(
         return bones[bj]?.name ?? ''
       },
       boneRest: (name: string) => b.boneRest.get(name),
+      // 卷曲方向跟宿主的掌心法向走（自己从几何估会被拇指带偏 ⇒ 掌向翻面 ⇒ 腕拧 180°）
+      palmNormalOf: (side) => host?.restHandFrame(side).normal.clone(),
     })
     const n = [...fingerCurl.values()].reduce((a, c) => a + c.delta.size, 0)
     console.info(`[mannequin] 手指卷曲场：${n} 顶点`)

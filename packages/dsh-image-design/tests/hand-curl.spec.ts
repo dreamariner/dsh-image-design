@@ -35,6 +35,7 @@ const curlField = computeFingerCurl({
     return fx.boneList[bj]?.name ?? ''
   },
   boneRest: (name: string) => fx.boneRest?.get(name) ?? fx.bindWorld.get(name),
+  palmNormalOf: (side) => host.restHandFrame(side).normal.clone(),
 })
 
 /** 某姿势下要叠的卷曲位移（自由手才有）。 */

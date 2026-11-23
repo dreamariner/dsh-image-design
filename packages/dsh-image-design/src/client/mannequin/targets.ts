@@ -323,8 +323,8 @@ function run(m: BodyMetrics): PoseTargets {
       //   的横向分量（back 0.5 / backOut 0.6）与竖直成 ~30° ⇒ 上臂外展 33°
       //   （实机实测 upper x ±0.51~0.57）= 肘像鸡翅膀张开；我上一轮还把「已外展的
       //   解」当意图基准写回 forward（循环论证），把外展固化进了预设。
-      handL: declareArm(m, 'L', -15, { x: 0, y: 0, z: -1 }),
-      handR: declareArm(m, 'R', 15, { x: 0, y: 0, z: 1 }),
+      handL: declareArm(m, 'L', -20, { x: 0, y: -0.26, z: -0.97 }),
+      handR: declareArm(m, 'R', 25, { x: 0, y: 0.21, z: 0.98 }),
     },
   }
 }

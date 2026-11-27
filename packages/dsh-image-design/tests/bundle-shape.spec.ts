@@ -46,4 +46,14 @@ describe('bundle 形态自守', () => {
   it('engines.dsh 声明了支持的 DSH 版本范围', () => {
     expect(pkg.engines?.dsh).toMatch(/^>=/)
   })
+
+  it('client 构建不得开 sourcemap（发布面不含 src：map 的 sourcesContent 会带源码全文）', () => {
+    // files 白名单收的是 lib 整个目录，client.js.map 会跟着进 npm 包。map 的
+    // sourcesContent 把 src/**/*.tsx 连同内联进来的 node_modules（zod 等）全文带上，
+    // 2026-11-27 实测两个仓分别是 1.3MB / 4.3MB。脚手架模板（create-dsh-plugin 的
+    // full / client 两个 client.ts.tpl）同期改为 sourcemap: false。
+    const cfg = readFileSync(join(PKG, 'tsdown.client.config.ts'), 'utf8')
+    expect(cfg).toMatch(/sourcemap:\s*false/)
+    expect(cfg).not.toMatch(/sourcemap:\s*true/)
+  })
 })

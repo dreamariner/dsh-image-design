@@ -39,7 +39,11 @@ export default defineConfig({
   target: 'es2022',
   fixedExtension: false,
   dts: false,
-  sourcemap: true,
+  // sourcemap 必须关：files 白名单收的是 lib 整个目录，map 里的 sourcesContent 会把
+  // src/**/*.tsx 连同内联进来的 node_modules（zod 等）全文打进 npm 包，等于源码外泄
+  // （2026-11-27 实测：client.js.map 4.3MB，其中 sourcesContent 2.8MB）。
+  // 需要本地调试时临时改 true，别提交、别发版。
+  sourcemap: false,
   deps: {
     neverBundle: EXTERNALS,
     alwaysBundle: (specifier: string) => !EXTERNALS.includes(specifier),

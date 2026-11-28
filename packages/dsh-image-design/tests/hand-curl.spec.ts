@@ -34,7 +34,7 @@ const curlField = computeFingerCurl({
     }
     return fx.boneList[bj]?.name ?? ''
   },
-  boneRest: (name: string) => fx.boneRest?.get(name) ?? fx.bindWorld.get(name),
+  boneRest: (name: string) => fx.bindWorld.get(name),
   palmNormalOf: (side) => host.restHandFrame(side).normal.clone(),
 })
 

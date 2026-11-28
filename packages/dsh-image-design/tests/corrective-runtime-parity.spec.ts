@@ -200,7 +200,9 @@ describe('运行时矫正对拍（复开条件）', () => {
       geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(basePos), 3))
       geom.setAttribute('skinIndex', fixture.skinIndex.clone() as unknown as THREE.BufferAttribute)
       geom.setAttribute('skinWeight', fixture.skinWeight.clone() as unknown as THREE.BufferAttribute)
-      const skeleton = new THREE.Skeleton(fixture.boneList, fixture.boneInverses)
+      // fixture 的骨是普通 Object3D 冒充（loadRigFixture 用 new THREE.Object3D() 建层级），
+  // three 的 Skeleton 只读 matrixWorld / matrix，运行时合法；类型面按本文件既有风格收窄。
+      const skeleton = new THREE.Skeleton(fixture.boneList as unknown as THREE.Bone[], fixture.boneInverses)
       const mesh = new THREE.SkinnedMesh(geom, new THREE.MeshBasicMaterial())
       mesh.frustumCulled = false
       fixture.root.add(mesh)

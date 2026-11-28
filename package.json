@@ -25,6 +25,6 @@
     "@types/node": "^24",
     "typescript": "^5.9",
     "vitest": "^5.0.3",
-    "@dreamariner/dsh-ctl": "^0.6.0"
+    "@dreamariner/dsh-ctl": "^0.7.0"
   }
 }

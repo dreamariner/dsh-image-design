@@ -82,7 +82,8 @@
   "dependencies": {
     "clsx": "^2.1.1",
     "three": "^0.170.0",
-    "zod": "^4.6.6"
+    "zod": "^4.6.6",
+    "execa": "^10.2.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",

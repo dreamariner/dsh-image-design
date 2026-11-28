@@ -7,7 +7,7 @@
 //   · 模型必须显式传：老接口 image-01 与 MiniMax-H3-Image 的参数面完全不同；
 //   · 结果必须立刻落盘：--out-dir 交给 mmx 下载（返回 URL 24 小时失效）。
 
-import { spawn } from 'node:child_process'
+import { execa } from 'execa'
 import type { GenerateParams, ImageModel } from './contract.ts'
 
 // 类型公开面在 contract.ts（types 子路径发布）；这里保留类型出口便于旧引用
@@ -111,9 +111,15 @@ export interface MmxRunResult {
 }
 
 /**
- * 执行 mmx 子进程。无重试（接口非幂等）；超时 SIGTERM 杀进程后按失败归档。
+ * 执行 mmx 子进程。无重试（接口非幂等）；超时杀进程树后按失败归档。
+ *
+ * 启动走 execa（与 dsh-ctl 0.7.0 的 run-tool 同一策略）：Windows 上 mmx-cli 是
+ * `mmx.cmd`，Node 20.12+ 直接 spawn .cmd 会 EINVAL（CVE-2024-27980 后），execa
+ * 负责 PATHEXT 解析、cmd.exe 包装与参数转义。killDescendants 让超时杀进程连
+ * 进程树一起（Windows = taskkill /T /F，POSIX = 进程组），不留 mmx 子进程孤儿。
+ *
  * 信号（signal）只在**尚未 spawn 前**生效：请求已发出的情况下杀进程拿不回任何
- * 结果还照样计费，所以调用方传来的取消语义只拦「还没发」这一段。
+ * 结果还照样计费，所以调用方传来的取消语义只拦「还没发」这一段（不传 cancelSignal）。
  */
 export function runMmxBin(bin: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<MmxRunResult> {
   return new Promise((resolve, reject) => {
@@ -121,22 +127,23 @@ export function runMmxBin(bin: string, args: string[], timeoutMs: number, signal
       reject(new Error('生成已取消（请求尚未发出，未计费）'))
       return
     }
-    let child: ReturnType<typeof spawn>
-    try {
-      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    } catch (e) {
-      reject(new Error(`无法启动 mmx（${bin}）：${e instanceof Error ? e.message : String(e)}`))
-      return
-    }
-    let stdout = ''
-    let stderr = ''
     let timedOut = false
     let settled = false
+    // execa 的 reject:false 把启动失败（ENOENT 等）折进结果而不是抛异常，与旧的
+    // 「error 事件给带指引的消息」口径对齐。
+    const child = execa(bin, args, {
+      reject: false,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      killDescendants: true,
+      // SIGTERM 后 5 秒不退则升级强杀（mmx 卡死兜底；execa 10 的升级选项在 spawn 时声明）
+      forceKillAfterDelay: 5_000,
+    })
     const timer = setTimeout(() => {
       timedOut = true
       child.kill('SIGTERM')
     }, Math.max(1_000, timeoutMs))
-
     const finish = (fn: () => void): void => {
       if (settled) return
       settled = true
@@ -144,17 +151,21 @@ export function runMmxBin(bin: string, args: string[], timeoutMs: number, signal
       fn()
     }
 
-    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString() })
-    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString() })
-    child.on('error', (err: NodeJS.ErrnoException) => {
-      finish(() => reject(new Error(
-        err.code === 'ENOENT'
-          ? `找不到 mmx 可执行文件（${bin}）：先 npm install -g mmx-cli，或在插件配置 mmxBin 里指定完整路径`
-          : `mmx 启动失败（${bin}）：${err.message}`,
-      )))
-    })
-    child.on('close', (code) => {
-      finish(() => resolve({ code: code ?? -1, stdout, stderr, timedOut }))
+    child.then((result) => {
+      finish(() => {
+        const cause = result.cause as (NodeJS.ErrnoException | undefined) | undefined
+        if (result.failed && result.exitCode === undefined && !result.isTerminated && cause?.code === 'ENOENT') {
+          reject(new Error(`找不到 mmx 可执行文件（${bin}）：先 npm install -g mmx-cli，或在插件配置 mmxBin 里指定完整路径`))
+          return
+        }
+        if (result.failed && result.exitCode === undefined && !result.isTerminated) {
+          reject(new Error(`mmx 启动失败（${bin}）：${cause?.message ?? result.shortMessage ?? '未知错误'}`))
+          return
+        }
+        resolve({ code: result.exitCode ?? -1, stdout: result.stdout, stderr: result.stderr, timedOut })
+      })
+    }).catch((e: unknown) => {
+      finish(() => reject(new Error(`mmx 执行失败（${bin}）：${e instanceof Error ? e.message : String(e)}`)))
     })
   })
 }

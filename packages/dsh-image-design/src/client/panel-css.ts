@@ -3,7 +3,7 @@
 // 规范：只消费 --dsw-alias-* / --dsw-radius-* / --dsw-elevation-* 语义 token，
 // 禁字面颜色与主题选择器（dark/light 由宿主 ui-theme 负责）。
 //
-// dsh-ui-cell 复制件（duc-*）的样式文本拼在本注入器里：顺序按 add note 的依赖序
+// dsh-ui-cell 复制件（img-*）的样式文本拼在本注入器里：顺序按 add note 的依赖序
 // （被复用者先注入；复制件的类名共存于同一个 <style>，同特异性规则后者胜）。
 // 插件自有类用 idi- 前缀，不与组件类相撞，拼在最后。
 
@@ -35,12 +35,12 @@ export const PANEL_CSS = `
   height: 100%; min-width: 0; color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-1); }
 
-/* 侧栏：duc-sidebar（壳，宽 96px 由 Sidebar 的 width prop 给，收起 48px）+ duc-sidebar-nav（条目），
+/* 侧栏：img-sidebar（壳，宽 96px 由 Sidebar 的 width prop 给，收起 48px）+ img-sidebar-nav（条目），
    header 槽放收起/展开钮，busy 指示放 footer 槽（idi-nav-busy 只管槽内竖排布局）。
-   收起钮占满 header 行宽并居中；padding 归零必须吃掉 duc-button-sm 的「0 10px」
+   收起钮占满 header 行宽并居中；padding 归零必须吃掉 img-button-sm 的「0 10px」
    （PANEL_CSS 先于 CELL_STYLES 注入，同特异性会输），挂双类提权重：否则折叠态
    24px 钮的内容盒只剩 4px，14px 图标被 flex 压成 3.5px 的一个点（2026-11-20 实机）。 */
-.idi-nav-toggle.duc-button { width: 100%; justify-content: center; padding: 0; }
+.idi-nav-toggle.img-button { width: 100%; justify-content: center; padding: 0; }
 .idi-nav-busy { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .idi-nav-busy-text { font-size: 10px; line-height: 14px;
   color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
@@ -56,7 +56,7 @@ export const PANEL_CSS = `
 .idi-sec { display: flex; flex-direction: column; gap: 8px; }
 .idi-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 /* 行内按钮不吃挤压：内容区改窄后「生成」主按钮曾被提示词挤成竖排字（2026-11-20 实机） */
-.idi-row > .duc-button { flex: none; }
+.idi-row > .img-button { flex: none; }
 .idi-row-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .idi-grow { flex: 1; min-width: 0; }
 .idi-w80 { width: 80px; flex: none; }

@@ -3,7 +3,7 @@
 // 纪律（media-platforms 实证过的坑）：
 //   · 事件处理器里读状态用 getState()（useClientState 是 Hook，只能在渲染期调）；
 //   · async 异常必须接住，不能让被拒 promise 静默丢弃；
-//   · 控件一律走 dsh-ui-cell 复制件（duc-*），插件自有类用 idi- 前缀。
+//   · 控件一律走 dsh-ui-cell 复制件（img-*），插件自有类用 idi- 前缀。
 
 import { useEffect, useState, type ReactNode } from 'react'
 import { Button } from './ui/button.tsx'
@@ -24,7 +24,7 @@ import { getState, patchForm, setState, useClientState, type FormState, type Pan
 import { MannequinView } from './MannequinView.tsx'
 import { Sidebar } from './ui/sidebar.tsx'
 import { SidebarNav } from './ui/sidebar-nav.tsx'
-import { IconClockOutlineRegular, IconPanelLeftOutlineRegular, IconSparkleOutlineRegular, IconUserOutlineRegular } from './ui/icons.tsx'
+import { IconClockOutlineRegular, IconPanelLeftOutlineRegular, IconSparkleOutlineRegular, IconUserOutlineRegular } from './icons-extra.tsx'
 
 const IMAGE_KEY = (runId: string, file: string): string => `${runId}/${file}`
 

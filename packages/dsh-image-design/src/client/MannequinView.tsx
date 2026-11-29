@@ -262,7 +262,7 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
     const SLACK = 4
     const onMouseDown = (e: MouseEvent): void => {
       const input = e.target
-      if (!(input instanceof HTMLInputElement) || !input.classList.contains('duc-slider')) return
+      if (!(input instanceof HTMLInputElement) || !input.classList.contains('img-slider')) return
       const r = input.getBoundingClientRect()
       const min = parseFloat(input.min)
       const max = parseFloat(input.max)

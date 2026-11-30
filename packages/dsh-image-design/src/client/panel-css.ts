@@ -9,6 +9,7 @@
 
 // dsh-ui-cell 基础层：间距刻度 --dsh-space-*，组件样式靠它解析，必须排注入第一位
 // （0.6.1 复制件起，组件内的间距一律走刻度变量；漏注入 = 那条声明被静默丢弃）
+import { injectCellStyles } from './ui/inject-cell-styles.ts'
 import { styles as foundationStyles } from './ui/foundation-css.ts'
 import { styles as sidebarStyles } from './ui/sidebar-css.ts'
 import { styles as sidebarNavStyles } from './ui/sidebar-nav-css.ts'
@@ -203,11 +204,12 @@ const CELL_STYLES = [
   spinnerStyles, switchStyles, tagStyles, textareaStyles,
 ]
 
+/**
+ * 注入面板与复制件样式（分块去重 + 引用计数，issue 044）。
+ * PANEL_CSS 为本插件独占块；CELL_STYLES 逐件分块，跨插件共享块（foundation 等
+ * 统一规范面）只落地一份，计数归零才移除。
+ * @returns 卸载函数：逐块计数减一。
+ */
 export function injectPanelStyles(): () => void {
-  const tag = document.createElement('style')
-  tag.dataset.plugin = '@dreamariner/dsh-image-design'
-  tag.dataset.pluginCss = '@dreamariner/dsh-image-design/panel.css'
-  tag.textContent = [PANEL_CSS, ...CELL_STYLES].join('\n')
-  document.head.appendChild(tag)
-  return () => { tag.remove() }
+  return injectCellStyles(document, [PANEL_CSS, ...CELL_STYLES])
 }

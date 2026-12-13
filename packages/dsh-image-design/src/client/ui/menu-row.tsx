@@ -1,5 +1,5 @@
 // menu-row.tsx：Menu 的行为依赖（官方 helper 保真复制；**rc.5 新增**）。
-// 上游来源：packages/client/ui-primitives/src/MenuRow.tsx @ dsh v0.2.2-rc.5 (9c2670d3bc)
+// 上游来源：packages/client/ui-primitives/src/MenuRow.tsx @ dsh v0.3.0-rc.1 (bb6cdc3826) (9c2670d3bc)
 /** Package-internal row presentation shared by component, data, and child menu entries. */
 import { useId } from 'react'
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react'

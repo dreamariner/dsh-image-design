@@ -1,5 +1,5 @@
 // menu-submenu-position.ts：Menu 的行为依赖（官方 helper 保真复制；**rc.5 新增**）。
-// 上游来源：packages/client/ui-primitives/src/menu-submenu-position.ts @ dsh v0.2.2-rc.5 (9c2670d3bc)
+// 上游来源：packages/client/ui-primitives/src/menu-submenu-position.ts @ dsh v0.3.0-rc.1 (bb6cdc3826) (9c2670d3bc)
 /** Choose between a side child card and a single-panel child page from layout-viewport space. */
 
 /** Gap between the parent card and a side child card, matching `.submenu` in Menu.module.css. */

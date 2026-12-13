@@ -1,16 +1,13 @@
-// Tooltip: DSH 官方 ui-primitives 保真复制。
-// 上游来源：packages/client/ui-primitives/src/Tooltip.tsx @ dsh v0.2.2-rc.5 (66491b05e3)
-// DOM 结构、行为与 token 引用照抄官方；类名前缀化由 add 转换器处理。
 /** Anchor-preserving tooltips; an optional body portal escapes clipping containers and stacking contexts that cap the bubble's z-index. */
 // ── 用法（生成物，勿手改：改 docs/wiki/demos/ 后跑 pnpm skill:usage）
 //   import { Tooltip } from './tooltip.tsx'
-//   <Tooltip label="打开记忆面板" shortcutKeys={['⌘', 'M']} side="bottom">
+//   <Tooltip label="打开数据面板" shortcutKeys={['⌘', 'M']} side="bottom">
 //   <Button variant="toolbar">悬停我</Button>
 //   props：ref / onPointerEnter / onPointerLeave / onPointerDown / onClick / onFocus / onBlur / useEffect / useDismissOnOutsidePointer / return
 // ────────────────────────────────────────────────────────────────────────
 
-import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react'
-import type { FocusEventHandler, MouseEventHandler, MutableRefObject, PointerEventHandler, ReactElement, Ref } from 'react'
+import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useRef, useState, version } from 'react'
+import type { FocusEventHandler, MouseEventHandler, PointerEventHandler, ReactElement, Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { ShortcutKeys } from './shortcut-keys.tsx'
 import { placeTooltip, type TooltipSide } from './tooltip-placement.ts'
@@ -41,6 +38,16 @@ interface AnchorProps {
 }
 
 type TooltipLabel = string | (() => string)
+
+/** React 19 keeps an element's ref in props and warns when code reads `element.ref`, where React 18 keeps it. */
+const REF_IN_PROPS = Number.parseInt(version, 10) >= 19
+
+/** Read the ref the anchor element was created with. */
+function anchorRef(anchor: ReactElement<AnchorProps>): Ref<HTMLElement> | undefined {
+  /* v8 ignore next -- React 18 arm; the unit suite runs against the single installed React major. */
+  if (!REF_IN_PROPS) return (anchor as ReactElement<AnchorProps> & { ref?: Ref<HTMLElement> }).ref
+  return anchor.props.ref
+}
 
 function clipped(anchor: HTMLElement): boolean {
   return [anchor, ...anchor.querySelectorAll<HTMLElement>('*')]
@@ -83,13 +90,12 @@ export function Tooltip({ label, shortcutKeys, side = 'right', align = 'center',
   const id = useId()
   const [pinned, setPinned] = useState(false)
   const anchor = useRef<HTMLElement | null>(null)
-  // React 18 keeps the element's ref outside props; forward it so wrapping an
-  // anchor in Tooltip never silently severs the owner's ref.
-  const childRef = (children as ReactElement<AnchorProps> & { ref?: Ref<HTMLElement> }).ref
+  // Forward the anchor's own ref so wrapping it in Tooltip never silently severs the owner's ref.
+  const childRef = anchorRef(children)
   const mergedRef = useCallback((el: HTMLElement | null) => {
     anchor.current = el
     if (typeof childRef === 'function') childRef(el)
-    else if (childRef != null) (childRef as MutableRefObject<HTMLElement | null>).current = el
+    else if (childRef != null) childRef.current = el
   }, [childRef])
   const [pos, setPos] = useState<DOMRect | null>(null)
   const bubble = useRef<HTMLSpanElement | null>(null)

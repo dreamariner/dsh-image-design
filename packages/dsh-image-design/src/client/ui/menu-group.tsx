@@ -1,5 +1,5 @@
 // menu-group.tsx：Menu 的行为依赖（官方 helper 保真复制）。
-// 上游来源：packages/client/ui-primitives/src/MenuGroup.tsx @ dsh v0.2.2-rc.1 (66491b05e3)
+// 上游来源：packages/client/ui-primitives/src/MenuGroup.tsx @ dsh v0.3.0-rc.1 (bb6cdc3826) (66491b05e3)
 /** Accessible menu groups with shared sticky-heading presentation and viewport observation. */
 import { useId, type ReactNode } from 'react'
 import { css } from './menu-group-css.ts'

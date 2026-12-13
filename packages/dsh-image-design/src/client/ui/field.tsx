@@ -2,7 +2,7 @@
 // 上游来源：无官方对应原子；token 纪律与类名约定同本仓全体。
 // ── 用法（生成物，勿手改：改 docs/wiki/demos/ 后跑 pnpm skill:usage）
 //   import { Field } from './field.tsx'
-//   <Field name="title" label="标题" description="会显示在记忆列表">
+//   <Field name="title" label="标题" description="会显示在条目列表">
 //   <Input />
 // ────────────────────────────────────────────────────────────────────────
 

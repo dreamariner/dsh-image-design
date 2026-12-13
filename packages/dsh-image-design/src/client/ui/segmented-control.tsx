@@ -7,7 +7,7 @@
 // ── 用法（生成物，勿手改：改 docs/wiki/demos/ 后跑 pnpm skill:usage）
 //   import { SegmentedControl } from './segmented-control.tsx'
 //   <SegmentedControl value={value} onChange={setValue}
-//   options={[{ value: 'memories', label: '记忆' }, …]} />
+//   options={[{ value: 'entries', label: '条目' }, …]} />
 // ────────────────────────────────────────────────────────────────────────
 
 import { useEffect, useRef } from 'react'

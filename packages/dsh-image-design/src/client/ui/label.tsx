@@ -2,7 +2,7 @@
 // 上游来源：无官方对应原子；token 纪律与类名约定同本仓全体。
 // ── 用法（生成物，勿手改：改 docs/wiki/demos/ 后跑 pnpm skill:usage）
 //   import { Label } from './label.tsx'
-//   <Label htmlFor="demo-input">记忆标题</Label>
+//   <Label htmlFor="demo-input">条目标题</Label>
 // ────────────────────────────────────────────────────────────────────────
 
 import { forwardRef } from 'react'

@@ -4,7 +4,7 @@
 // DOM 结构、icon 槽位、原生属性透传与 ref 全部照抄官方实现。
 // ── 用法（生成物，勿手改：改 docs/wiki/demos/ 后跑 pnpm skill:usage）
 //   import { Input } from './input.tsx'
-//   <Input value={text} onChange={(event) => setText(event.target.value)} placeholder="搜索记忆…" />
+//   <Input value={text} onChange={(event) => setText(event.target.value)} placeholder="搜索条目…" />
 //   <Input value={text} onChange={(event) => setText(event.target.value)} icon={<IconSearchOutlineRegular size={13} />} />
 // ────────────────────────────────────────────────────────────────────────
 

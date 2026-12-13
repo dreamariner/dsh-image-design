@@ -1,5 +1,8 @@
 // use-menu-submenu.ts：Menu 的行为依赖（官方 helper 保真复制；**rc.5 新增**）。
 // 上游来源：packages/client/ui-primitives/src/useMenuSubmenu.ts @ dsh v0.2.2-rc.5 (9c2670d3bc)
+// 本地偏离（2026-12-13，DSH 0.3.0-rc.1 起 client 类型基线是 React 19）：panelRef 与 listRef
+// 两处类型带 `| null`。React 19 类型下 `useRef<T>(null)` 返回 `RefObject<T | null>`，rc.5 源的
+// `RefObject<HTMLDivElement>` 接不住；上游 rc.1 同名文件（已搬到 src/client/）也是带 null 的写法。
 /** Owns one menu's child layout mode, pointer grace, and focus transitions. */
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject, SyntheticEvent } from 'react'
@@ -17,7 +20,7 @@ export function menuHoverAllowed(event: { pointerType: string }): boolean {
 
 interface MenuSubmenu {
   entry: (MenuItem & { submenu: readonly MenuEntry[] }) | undefined
-  panelRef: RefObject<HTMLDivElement>
+  panelRef: RefObject<HTMLDivElement | null>
   /** CSS anchor name of the root card's anchor box; the child card is placed against it. */
   parentAnchor: string
   /** Whether the layout mode for the current child is known; the card stays hidden until it is. */
@@ -43,7 +46,7 @@ export function useMenuSubmenu(options: {
   open: boolean
   items: readonly MenuEntry[]
   footer: readonly MenuEntry[] | undefined
-  listRef: RefObject<HTMLDivElement>
+  listRef: RefObject<HTMLDivElement | null>
   refocusAnchor: () => void
 }): MenuSubmenu {
   const { open, items, footer, listRef, refocusAnchor } = options

@@ -25,7 +25,7 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { POSES, poseJoints, type JointRotations } from '../src/client/mannequin/poses.ts'
 import { applyRigPose, type RigBinding } from '../src/client/mannequin/rig.ts'
-import { loadRigFixture } from './helpers/rig-fixture.ts'
+import { loadRigFixture , snapshotPoseFor } from './helpers/rig-fixture.ts'
 import { BONE } from '../src/client/mannequin/body.ts'
 import {
   accumulateCorrective,
@@ -61,6 +61,7 @@ function fixtureInput(position: Float32Array): CorrectiveInput {
       applyRigPose(binding, joints)
       fixture.root.updateMatrixWorld(true)
     },
+    snapshotPose: snapshotPoseFor(fixture),
   }
 }
 

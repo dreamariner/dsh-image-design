@@ -6,7 +6,7 @@
 //   data/modifiers/measurement_modifiers.json  CC0
 //   plugins/0_modeling_a_measurement.py  CC0（提取 Ruler 顶点环）
 //
-// 精选清单：20 项测量（incr/decr 各一）+ 身体/脸/手部位雕刻 ~60 个。
+// 精选清单：20 项测量（incr/decr 各一）+ 身体/脸/手部位雕刻 ~60 个 + macrodetails 全族。
 // 不拉全量 1280 个（体积失控），只拉对「精确身材 + 个体特征」有辨识度的。
 // 左右成对的部位只写 l- 侧，脚本自动补拉同名 r-（MakeHuman 的对称 modifier 就是
 // l/r 两个 target 同权重；运行时 applyPreciseShape 对 l- 名自动补 r-，见 shape3.ts）。
@@ -108,16 +108,6 @@ for (const s of SCULPT) targets.push(`targets/${s}.target`)
 const MIRRORED = SCULPT.filter((s) => /\/l-/.test(s)).map((s) => s.replace('/l-', '/r-'))
 for (const s of MIRRORED) targets.push(`targets/${s}.target`)
 
-// 性别基：HM08 base 是中性体。注意 macrodetails/universal-* 是 604 字节的空占位文件
-// （只有注释、零位移），真正带位移的是 {race}-{gender}-{age} 这一族（~400KB 密集）。
-// 取 caucasian-{female,male}-young 作两端，性别在两者之间线性插值；年龄固定青年，
-// 肌肉/体重/年龄感仍由既有 sculpt morph 叠加。
-const GENDER_BASE = [
-  'macrodetails/caucasian-female-young',
-  'macrodetails/caucasian-male-young',
-]
-for (const g of GENDER_BASE) targets.push(`targets/${g}.target`)
-
 // 乳房形态：MakeHuman 的 cup × firmness 二维档位（young + average 体格）。
 // cup 决定容积/前突，firmness 决定集中度与下垂——这两个才是「女性胸型」的本体，
 // measure-bust-circ 只改整体围度，做不出形状。
@@ -130,6 +120,37 @@ for (const c of CUPS) {
     targets.push(`targets/breast/female-young-averagemuscle-averageweight-${c}-${f}.target`)
   }
 }
+
+// ── macrodetails 全族（issue 010 Phase 1d）──────────────────────────────────
+// 上游 data/targets/macrodetails 的三组：
+//   {race}-{gender}-{age}                          种族 × 性别 × 年龄的体形基
+//   universal-{gender}-{age}-{muscle}-{weight}     肌肉 × 体重（average-average 是空占位）
+//   proportions/{gender}-{age}-{muscle}-{weight}-{ideal|uncommon}proportions
+//   height/…                                       比例性身高：与本项目的「整体缩放 = 精确 cm」
+//                                                  语义冲突，**不拉**（见 issue 010 进度日志）
+// 年龄只取 young / old：child / baby 会把成人骨架的比例假设整个推翻，且素体只服务成人
+// 参考图，不做未成年人体型（2026-12-07 裁定）。
+const RACES = ['caucasian', 'asian', 'african']
+const GENDERS = ['female', 'male']
+const AGES = ['young', 'old']
+const MUSCLES = ['minmuscle', 'averagemuscle', 'maxmuscle']
+const WEIGHTS = ['minweight', 'averageweight', 'maxweight']
+
+const MACRO = []
+for (const r of RACES) for (const g of GENDERS) for (const a of AGES) MACRO.push(`macrodetails/${r}-${g}-${a}`)
+for (const g of GENDERS) for (const a of AGES) for (const m of MUSCLES) for (const w of WEIGHTS) {
+  if (m === 'averagemuscle' && w === 'averageweight') continue // 空占位（604 字节，零位移）
+  MACRO.push(`macrodetails/universal-${g}-${a}-${m}-${w}`)
+}
+// proportions 只取 averagemuscle-averageweight 档：72 个全拉是 13.5MB 二进制（其中
+// 大半互为重复文件），而比例项与肌肉/体重的耦合很弱，用平均体格那一档足够。
+for (const g of GENDERS) for (const a of AGES) {
+  for (const p of ['idealproportions', 'uncommonproportions']) {
+    MACRO.push(`macrodetails/proportions/${g}-${a}-averagemuscle-averageweight-${p}`)
+  }
+}
+// 旧的「性别基」两项已被上面的 {race}-{gender}-{age} 覆盖，不再单独拉
+for (const m of MACRO) targets.push(`targets/${m}.target`)
 
 const extra = [
   'modifiers/measurement_modifiers.json',

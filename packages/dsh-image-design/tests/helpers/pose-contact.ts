@@ -12,16 +12,58 @@
 
 import * as THREE from 'three'
 import { poseJoints, type JointRotations } from '../../src/client/mannequin/poses.ts'
-import { applyRigPose, type RigBinding } from '../../src/client/mannequin/rig.ts'
+import { applyRigPose, type PoseExtras, type RigBinding } from '../../src/client/mannequin/rig.ts'
 import { CollisionSurface, BodyPartCollider } from '../../src/client/mannequin/contact.ts'
+import {
+  BONE, TORSO_BONE_SET, footBones, foreArmBones, handBones, shinBones, thighBones, upperArmBones,
+  type Side,
+} from '../../src/client/mannequin/body.ts'
 import type { RigFixture } from './rig-fixture.ts'
 
-/** 碰撞目标：躯干 + 双腿（手臂可能撞到的部位）。 */
-const TARGET_BONES = new Set([
-  'mixamorigHips', 'mixamorigSpine', 'mixamorigSpine1', 'mixamorigSpine2', 'mixamorigSpine3',
-  'mixamorigLeftUpLeg', 'mixamorigLeftLeg', 'mixamorigLeftFoot', 'mixamorigLeftToeBase',
-  'mixamorigRightUpLeg', 'mixamorigRightLeg', 'mixamorigRightFoot', 'mixamorigRightToeBase',
+/**
+ * 碰撞目标：躯干（含上胸）+ 头 + 双腿（手臂可能撞到的部位）。
+ *
+ * 官方权重下大腿 / 小腿下段的主导骨是**扭转骨**（UpLegTwist / LegTwist）、髋两侧是
+ * pelvis.L/R、肩胛区是 scapula.L/R ⇒ 必须按骨组收，否则目标面片集整段缺失，
+ * 穿深判据会漏判（换骨架后的重标，issue 010 Phase 1）。
+ *
+ * 头与上胸是 2026-12-08 补进来的：此前审计**看不见**这两处（实测基体 case-18 的手
+ * 在头里 63mm、随机体型 case-4 的拇指在胸骨后 41mm，审计都报 0）。碰撞云里一直有
+ * head 与 torsoChest 两段，判据与审计口径不一致时量出来的「判据误差」没有意义。
+ */
+/**
+ * 肩关节区半径（米）：上臂**近端**（Arm 主导）且离肩关节这么近的顶点不参与
+ * 「手臂 vs 躯干」的穿深审计。
+ *
+ * 为什么：上臂近端的皮肤与肩胛 / 锁骨的皮肤在解剖上就是连续的（三角肌盖在肩关节上）。
+ * 手臂一抬起来，上臂近端的顶点必然落在「躯干面」的内侧 —— 审计按主导骨收面片，
+ * 肩胛 / 锁骨主导的面正好盖在它外面，径向射线打到的是肩帽外表面，读数就是
+ * 「肩关节到肩帽外皮的距离」。实测（fuzz 随机体型 case-10）：离肩关节 5.3cm 的上臂
+ * 顶点读数 85.8mm，而关节只动 1e-16 弧度（脊柱限位的四元数往返）读数就在 0 与 85.8mm
+ * 之间翻 —— 命中面的归属在肩帽边界上不确定，这种读数既不是穿模也不稳定，不能当门禁。
+ * 上臂远端（ArmTwist 主导）、前臂、手照常审计，「上臂压进胸侧」由它们兜住。
+ */
+const SHOULDER_ZONE_M = 0.10
+
+const TARGET_BONES = new Set<string>([
+  ...TORSO_BONE_SET,
+  ...thighBones('Left'), ...thighBones('Right'),
+  ...shinBones('Left'), ...shinBones('Right'),
+  ...footBones('Left'), ...footBones('Right'),
+  BONE.head,
 ])
+
+/** 一侧手臂的全部带权重骨（上臂 + 前臂 + 手；含扭转骨与指骨）。 */
+export function armBones(side: Side): string[] {
+  return [...upperArmBones(side), ...foreArmBones(side), ...handBones(side)]
+}
+
+/** 穿深审计只认**渲染顶点**：helper / joint 立方体没有面，却带着官方权重
+ *  （joint-ground 立方体挂在 Hips 上、绑定态在髋下 0.95m，坐姿里被拖到 y≈−0.43），
+ *  混进源点集 / 目标面片集会把读数整个带偏 ✗。 */
+export function isBodyVertex(fx: RigFixture, i: number): boolean {
+  return i < fx.bodyVertexCount
+}
 
 export interface PoseContact {
   /** 最大穿深（米）。 */
@@ -32,6 +74,18 @@ export interface PoseContact {
   byPart: Record<string, number>
   /** 穿得最深的顶点位置（调试用）。 */
   deepestPos?: [number, number, number]
+  /**
+   * **链**（上臂 + 前臂，不含手）的最大穿深与部位说明（issue 010 Phase 3b）。
+   *
+   * 为什么要分开：链的穿深由肘位（swivel）决定，手的穿深由目标投影 + 指尖避让决定，
+   * 两者的修法不同；混在一个数里，链的改善会被手的恶化掩盖（Phase 3b 实测就是靠
+   * 逐例明细才看清「链降了、手反而 96mm」）。
+   */
+  chainPen: number
+  chainLabel: string
+  /** **手**（腕 + 掌 + 指）的最大穿深与部位说明。 */
+  handPen: number
+  handLabel: string
 }
 
 /** 蒙皮后整身顶点世界坐标。 */
@@ -44,8 +98,13 @@ export function skinPositions(
   fx: RigFixture,
   joints: ReturnType<typeof poseJoints>,
   offsets?: Map<number, THREE.Vector3>,
+  extras?: PoseExtras,
 ): Float32Array {
-  applyRigPose({ bones: fx.bones, zSign: fx.zSign } as unknown as RigBinding, joints)
+  applyRigPose(
+    { bones: fx.bones, zSign: fx.zSign, byName: fx.byName } as unknown as RigBinding,
+    joints,
+    extras,
+  )
   fx.root.updateMatrixWorld(true)
   const m = new THREE.Matrix4()
   const v = new THREE.Vector3()
@@ -84,7 +143,7 @@ export function dominantBone(fx: RigFixture, i: number): string {
 /** 目标部位的面片索引（三个顶点里至少两个属于目标部位；见 contact.ts 的说明）。 */
 export function targetFaceIndices(fx: RigFixture): Uint32Array {
   const set = new Set<number>()
-  for (let i = 0; i < fx.position.count; i++) if (TARGET_BONES.has(dominantBone(fx, i))) set.add(i)
+  for (let i = 0; i < fx.bodyVertexCount; i++) if (TARGET_BONES.has(dominantBone(fx, i))) set.add(i)
   const out: number[] = []
   for (let t = 0; t < fx.index.length; t += 3) {
     const a = fx.index[t], b = fx.index[t + 1], c = fx.index[t + 2]
@@ -104,8 +163,9 @@ export function poseContactJoints(
   fx: RigFixture,
   joints: JointRotations,
   offsets?: Map<number, THREE.Vector3>,
+  extras?: PoseExtras,
 ): PoseContact {
-  const posed = skinPositions(fx, joints, offsets)
+  const posed = skinPositions(fx, joints, offsets, extras)
   const bindNormals = new Float32Array(fx.position.count * 3)
   for (let i = 0; i < fx.position.count; i++) {
     bindNormals[i * 3] = fx.normal.getX(i)
@@ -116,37 +176,62 @@ export function poseContactJoints(
   const surface = new CollisionSurface({ positions: posed, indices: idx, bindNormals })
   const boneOfFace = (f: number) => dominantBone(fx, idx[f * 3])
   const at = (bone: string) => fx.byName.get(bone)!.getWorldPosition(new THREE.Vector3())
-  const is = (...names: string[]) => (f: number) => names.includes(boneOfFace(f))
+  const is = (...names: string[]) => {
+    const set = new Set(names)
+    return (f: number) => set.has(boneOfFace(f))
+  }
   const parts: BodyPartCollider[] = [
-    new BodyPartCollider('左大腿', at('mixamorigLeftUpLeg'), at('mixamorigLeftLeg'), surface, is('mixamorigLeftUpLeg')),
-    new BodyPartCollider('右大腿', at('mixamorigRightUpLeg'), at('mixamorigRightLeg'), surface, is('mixamorigRightUpLeg')),
-    new BodyPartCollider('左小腿', at('mixamorigLeftLeg'), at('mixamorigLeftFoot'), surface, is('mixamorigLeftLeg')),
-    new BodyPartCollider('右小腿', at('mixamorigRightLeg'), at('mixamorigRightFoot'), surface, is('mixamorigRightLeg')),
-    new BodyPartCollider('躯干', at('mixamorigHips'), at('mixamorigSpine3'), surface,
-      is('mixamorigHips', 'mixamorigSpine', 'mixamorigSpine1', 'mixamorigSpine2', 'mixamorigSpine3')),
+    new BodyPartCollider('左大腿', at('mixamorigLeftUpLeg'), at('mixamorigLeftLeg'), surface, is(...thighBones('Left'))),
+    new BodyPartCollider('右大腿', at('mixamorigRightUpLeg'), at('mixamorigRightLeg'), surface, is(...thighBones('Right'))),
+    new BodyPartCollider('左小腿', at('mixamorigLeftLeg'), at('mixamorigLeftFoot'), surface, is(...shinBones('Left'))),
+    new BodyPartCollider('右小腿', at('mixamorigRightLeg'), at('mixamorigRightFoot'), surface, is(...shinBones('Right'))),
+    new BodyPartCollider('躯干', at('mixamorigHips'), at('mixamorigSpine3'), surface, is(...TORSO_BONE_SET)),
+    // 上胸（spine3 以上到颈根）与头：与躯干段共轴相接，各管自己的轴向范围（strictRange）。
+    // 躯干段的轴止于 spine3，颈根 / 胸骨后的点会被夹到轴端再打射线，胸腔中线那条射线
+    // 直接穿过颈孔 → 报 0（盲区，2026-12-08 实测拇指在胸骨后 41mm 而审计报 0）。
+    new BodyPartCollider('上胸', at('mixamorigSpine3'), at('mixamorigNeck'), surface, is(...TORSO_BONE_SET), true),
+    new BodyPartCollider('头', at('mixamorigNeck'), at('mixamorigHeadTop'), surface, is(BONE.head), true),
   ]
+  const armSet = new Set([...armBones('Left'), ...armBones('Right')])
+  const handSet = new Set([...handBones('Left'), ...handBones('Right')])
   const armIdx: number[] = []
-  for (let i = 0; i < fx.position.count; i++) {
-    const n = dominantBone(fx, i)
-    if (/Arm$|ForeArm$|Hand$|HandEnd$/.test(n)) armIdx.push(i)
+  for (let i = 0; i < fx.bodyVertexCount; i++) {
+    if (armSet.has(dominantBone(fx, i))) armIdx.push(i)
   }
   const p = new THREE.Vector3()
   const byPart: Record<string, number> = {}
   let maxPen = 0, label = ''
+  let chainPen = 0, chainLabel = ''
+  let handPen = 0, handLabel = ''
   let deepestPos: [number, number, number] | undefined
+  // 肩关节位置（两侧）：上臂近端顶点离它 < SHOULDER_ZONE_M 的跳过（见该常量的说明）
+  const shoulderAt: Record<'Left' | 'Right', THREE.Vector3> = {
+    Left: at('mixamorigLeftArm'),
+    Right: at('mixamorigRightArm'),
+  }
   for (const i of armIdx) {
     p.set(posed[i * 3], posed[i * 3 + 1], posed[i * 3 + 2])
+    const bone = dominantBone(fx, i)
+    const sideOfBone: 'Left' | 'Right' = bone.includes('Left') ? 'Left' : 'Right'
+    if (
+      (bone === `mixamorig${sideOfBone}Arm`)
+      && p.distanceTo(shoulderAt[sideOfBone]) < SHOULDER_ZONE_M
+    ) continue
+    const isHand = handSet.has(bone)
     for (const part of parts) {
       const d = part.depth(p)
       if (d > (byPart[part.name] ?? 0)) byPart[part.name] = d
       if (d > maxPen) {
         maxPen = d
-        label = `${part.name}（${dominantBone(fx, i)}）`
+        label = `${part.name}（${bone}）`
         deepestPos = [p.x, p.y, p.z]
       }
+      if (isHand) {
+        if (d > handPen) { handPen = d; handLabel = `${part.name}（${bone}）` }
+      } else if (d > chainPen) { chainPen = d; chainLabel = `${part.name}（${bone}）` }
     }
   }
-  return { maxPen, label, byPart, deepestPos }
+  return { maxPen, label, byPart, deepestPos, chainPen, chainLabel, handPen, handLabel }
 }
 
 /**
@@ -172,19 +257,23 @@ export function handThighGapJoints(
   const surface = new CollisionSurface({ positions: posed, indices: idx, bindNormals })
   const boneOfFace = (f: number) => dominantBone(fx, idx[f * 3])
   const at = (bone: string) => fx.byName.get(bone)!.getWorldPosition(new THREE.Vector3())
+  const thighSet = new Set(thighBones(side))
   const thigh = new BodyPartCollider(
     side === 'Left' ? '左大腿' : '右大腿',
     at(`mixamorig${side}UpLeg`), at(`mixamorig${side}Leg`), surface,
-    (f: number) => boneOfFace(f) === `mixamorig${side}UpLeg`,
+    (f: number) => thighSet.has(boneOfFace(f)),
   )
+  const handSet = new Set(handBones(side))
   const palm: number[] = []
-  for (let i = 0; i < fx.position.count; i++) {
-    const n = dominantBone(fx, i)
-    if (n === `mixamorig${side}Hand` || n === `mixamorig${side}HandEnd`) palm.push(i)
+  for (let i = 0; i < fx.bodyVertexCount; i++) {
+    if (handSet.has(dominantBone(fx, i))) palm.push(i)
   }
   const p = new THREE.Vector3()
   let gap = Infinity
-  for (let k = 0; k < palm.length; k += 4) {
+  // ⚠ 早先每 4 个顶点取 1 个（`k += 4`）：间隙读数会漏掉最贴近腿面的那个顶点，
+  //   实测 sit / kneel 的读数因此偏乐观 ~1.6mm（顶点的间距量级）。判据量的是极值，
+  //   抽样就是漏判，全部顶点都要量。
+  for (let k = 0; k < palm.length; k++) {
     const i = palm[k]
     p.set(posed[i * 3], posed[i * 3 + 1], posed[i * 3 + 2])
     const g = thigh.gap(p)
@@ -236,20 +325,21 @@ export function handThighContact(
   const surface = new CollisionSurface({ positions: posed, indices: idx, bindNormals })
   const boneOfFace = (f: number) => dominantBone(fx, idx[f * 3])
   const at = (bone: string) => fx.byName.get(bone)!.getWorldPosition(new THREE.Vector3())
+  const thighSet = new Set(thighBones(side))
   const thigh = new BodyPartCollider(
     side === 'Left' ? '左大腿' : '右大腿',
     at(`mixamorig${side}UpLeg`), at(`mixamorig${side}Leg`), surface,
-    (f: number) => boneOfFace(f) === `mixamorig${side}UpLeg`,
+    (f: number) => thighSet.has(boneOfFace(f)),
   )
   const wristBind = fx.bindWorld.get(`mixamorig${side}Hand`)!
   const bindPos = (i: number) => new THREE.Vector3(
     fx.position.getX(i), fx.position.getY(i), fx.position.getZ(i),
   )
   // 手部顶点在绑定姿态里的分类（刚体 → 姿势里不变 ✓）
+  const handSet = new Set(handBones(side))
   const handIdx: number[] = []
-  for (let i = 0; i < fx.position.count; i++) {
-    const n = dominantBone(fx, i)
-    if (n === `mixamorig${side}Hand` || n === `mixamorig${side}HandEnd`) handIdx.push(i)
+  for (let i = 0; i < fx.bodyVertexCount; i++) {
+    if (handSet.has(dominantBone(fx, i))) handIdx.push(i)
   }
   const depthOf = new Map<number, number>()
   const alongOf = new Map<number, number>()

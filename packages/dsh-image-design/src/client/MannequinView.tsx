@@ -18,14 +18,31 @@ import { POSES } from './mannequin/poses.ts'
 import { type ShotKind } from './mannequin/camera.ts'
 import { CAPTURE_LENGTHS, CAPTURE_RATIOS, type CaptureLength, type CaptureRatio } from './mannequin/capture.ts'
 import { createViewer, type Viewer, type ViewerAssets, BODY_GLB_FILE, MORPH_BIN_FILE, MORPH_MANIFEST_FILE } from './mannequin/viewer.ts'
-import { fromRefTargets, toRefTargets } from './mannequin/archive.ts'
+import { fromRefTargets, migrateRefRecord, toRefTargets } from './mannequin/archive.ts'
 import { applySemanticAction, SEMANTIC_ACTION_LABELS, type SemanticActionId } from './mannequin/targets.ts'
 import type { MorphManifest } from './mannequin/morph.ts'
-import type { PreciseBodyParams } from './mannequin/shape3.ts'
+import { normalizeMacro, type PreciseBodyParams, type RaceMix } from './mannequin/shape3.ts'
 import type { EndEffectorId, PoseTargets } from './mannequin/solver.ts'
 import type { ImageDesignApi, RefSummaryView } from './api.ts'
 
 const REF_KEY = (refId: string, file: string): string => `${refId}/${file}`
+
+/**
+ * 渲染蒙皮公式（issue 010 Phase 4）。
+ *
+ * `'lbs'` = three 的 GPU 线性混合（历史默认）；`'dqs'` = CPU 双四元数蒙皮（扭转处保体积，
+ * 膝 / 肘环带实测 100% / ≥96.9%，矫正场按 DQS 重烘）。
+ *
+ * **2026-12-09 默认切到 `'dqs'`**，依据三条：
+ *   ① 肩 / 髋环带塌陷：LBS 下上臂根最差 0.886（run）、大腿根 0.856（sit）；DQS 不改矫正场
+ *      就补到 0.933 / 0.965（门禁 `tests/shoulder-hip-collapse.spec.ts`）；
+ *   ② 目检替代：`tests/preview-render.spec.ts` 软件光栅化出 LBS | DQS 并排图（sit / run /
+ *      hands-on-hips / kneel / t-pose / walk，两种视角），肩 / 髋 / 膝 DQS 明显更饱满，
+ *      没有鼓包与尖刺（屈曲处轻微鼓的迹象只有 t-pose 上臂根 1.008）；
+ *   ③ 无头对拍与评估门禁全绿（`dqs-eval` / `pose-collapse-dqs` / `viewer-dqs-parity`）。
+ * 真机上的最终观感（紧身衣壳边缘、拍摄成像）仍建议实机再看一眼；回退只需改回 `'lbs'`。
+ */
+const RENDER_SKIN_MODE: 'lbs' | 'dqs' = 'dqs'
 
 /** 21 项测量分组（key = manifest measure 名）。基准 cm 不手填：构建期实测写进
  *  manifest 的 baseCm，运行时经 readAsset 读到（2026-11-17 审计：手填 21 项有
@@ -124,6 +141,57 @@ const BREAST_SLIDERS: Array<{ key: keyof PreciseBodyParams['breast']; label: str
   { key: 'nipple', label: '乳头', min: 0, max: 1 },
 ]
 
+/** 宏观体型滑杆（macrodetails 全族；0..1，0.5 = 平均/中性）。 */
+const MACRO_SLIDERS: Array<{ key: 'age' | 'muscle' | 'weight' | 'proportions'; label: string; hint: string }> = [
+  { key: 'age', label: '年龄', hint: '青年 ↔ 老年' },
+  { key: 'muscle', label: '肌肉', hint: '少 ↔ 多（同体重下肌肉少 = 腹部更松）' },
+  { key: 'weight', label: '体重', hint: '瘦 ↔ 胖' },
+  { key: 'proportions', label: '比例', hint: '不常见 ↔ 理想（0.5 不施加）' },
+]
+
+/**
+ * 动作片段库（issue 010 Phase 5b）。
+ *
+ * 片段 = 一串**意图关键帧**（手该在哪 / 脚该在哪 / 根位多高），帧间 smoothstep 插值后
+ * 交给求解器，于是接触、平衡、力矩上限、解剖限位全部复用；换个体型同一个片段按新体型重解。
+ * 关键帧由预设序列生成（viewer.buildClip 按当前体型换算意图）。
+ * `seconds[i]` = 第 i 帧到下一帧的时长；首尾预设相同才能无缝循环（loop）。
+ */
+const CLIP_LIBRARY: Array<{
+  id: string
+  name: string
+  /** 预设序列型（`ids`）或动捕型（`mocap`：CMU BVH 资产名）。二者只填其一。 */
+  ids?: string[]
+  seconds?: number[]
+  mocap?: string
+  loop: boolean
+}> = [
+  { id: 'walk-run-walk', name: '行走 → 奔跑 → 行走', ids: ['walk', 'run', 'walk'], seconds: [0.7, 0.7, 0.7], loop: true },
+  { id: 'stand-sit-stand', name: '站立 → 坐下 → 站起', ids: ['stand', 'sit', 'stand'], seconds: [1.0, 1.0, 1.0], loop: true },
+  { id: 'stand-kneel-stand', name: '站立 → 跪坐 → 站起', ids: ['stand', 'kneel', 'stand'], seconds: [1.0, 1.0, 1.0], loop: true },
+  { id: 'pose-tour', name: '预设巡演（A → 站 → 叉腰 → 走 → 跑 → 坐 → 跪 → T → A）', ids: ['a-pose', 'stand', 'hands-on-hips', 'walk', 'run', 'sit', 'kneel', 't-pose', 'a-pose'], seconds: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], loop: false },
+  // CMU 动捕（Phase 5c）：BVH → 意图关键帧，按当前体型重定向后再重解。
+  // 资产来自 mocap.cs.cmu.edu（致谢见包 README），BVH 文本经 host 的 readAsset 读。
+  { id: 'mocap-walk', name: '动捕 · 行走（CMU 02_01）', mocap: 'mocap/02_01.bvh', loop: true },
+  { id: 'mocap-run', name: '动捕 · 奔跑（CMU 02_03）', mocap: 'mocap/02_03.bvh', loop: true },
+  { id: 'mocap-wave', name: '动捕 · 挥手（CMU 141_16）', mocap: 'mocap/141_16.bvh', loop: true },
+]
+
+/** 播放速度档（时间轴）。 */
+const CLIP_SPEEDS: Array<{ value: string; label: string }> = [
+  { value: '0.25', label: '0.25×' },
+  { value: '0.5', label: '0.5×' },
+  { value: '1', label: '1×' },
+  { value: '2', label: '2×' },
+]
+
+/** 种族滑杆（三项自动归一）。 */
+const RACE_SLIDERS: Array<{ key: keyof RaceMix; label: string }> = [
+  { key: 'caucasian', label: '高加索' },
+  { key: 'asian', label: '亚洲' },
+  { key: 'african', label: '非洲' },
+]
+
 /** 性别滑杆读数（0=男 1=女，中间为混合态）。 */
 function genderLabel(g: number): string {
   if (g < 0.2) return '男'
@@ -147,6 +215,10 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
    *  基准若用裸网格 baseCm，一动滑杆就把目标写成裸网格值，求解器把性别形变
    *  出来的胸压回去——2026-11-18 实机「胸围极速坍塌且滑回原位无法恢复」根因。 */
   const [measurePreviews, setMeasurePreviews] = useState<Record<string, number>>({})
+  /** 连续动作（Phase 5b）：当前片段 id（'' = 无，单帧姿势）与时间轴读数。 */
+  const [clipId, setClipId] = useState('')
+  const [clipLoop, setClipLoop] = useState(false)
+  const [clipUi, setClipUi] = useState({ time: 0, duration: 0, playing: false, speed: 1 })
 
   // 懒挂载：拉资产 → 建 viewer → GLB 解码 + morph 就绪
   useEffect(() => {
@@ -173,7 +245,7 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
           onOrbit: (orbit) => { patchMan({ orbit }) },
           // 拖完肢体 = 手调过姿势：姿势标签置 unknown（不再是任何库内预设）✓
           onTargets: (targets) => { patchMan({ targets, poseId: 'unknown' }) },
-        })
+        }, { skinMode: RENDER_SKIN_MODE })
         if (cancelled) { viewer.dispose(); return }
         viewerRef.current = viewer
         viewer.setPose(POSES.find((p) => p.id === cur.poseId)?.joints ?? {})
@@ -299,6 +371,90 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
     return () => { cancelled = true }
   }, [api, man.refs])
 
+  // 时间轴读数：播放中时间由 viewer 的渲染循环按真实流逝时间推进，这里只做低频同步；
+  // 片段被拖肢体 / 切预设清掉时（clipState().clipId 变了）也在这里发现并复位面板。
+  useEffect(() => {
+    if (clipId === '') {
+      setClipUi({ time: 0, duration: 0, playing: false, speed: 1 })
+      return
+    }
+    const sync = (): void => {
+      const viewer = viewerRef.current
+      if (viewer === null) return
+      const st = viewer.clipState()
+      if (st.clipId !== clipId) { setClipId(''); return }
+      setClipUi({ time: st.time, duration: st.duration, playing: st.playing, speed: st.speed })
+    }
+    sync()
+    const timer = setInterval(sync, 80)
+    return () => { clearInterval(timer) }
+  }, [clipId])
+
+  /** 载入（或清空）一个片段：关键帧意图按当前体型换算，交给 viewer。 */
+  const loadClip = (id: string, loop: boolean): void => {
+    const viewer = viewerRef.current
+    if (viewer === null) return
+    const def = CLIP_LIBRARY.find((c) => c.id === id)
+    if (def === undefined) {
+      viewer.setClip(null)
+      setClipId('')
+      return
+    }
+    // 动片段：BVH 文本要先从 host 资产读出来（异步），其余路径同步
+    if (def.mocap !== undefined) {
+      void (async () => {
+        try {
+          const asset = await api.readAsset(def.mocap!)
+          const text = new TextDecoder().decode(asset.bytes)
+          const built = viewer.buildMocapClip(text, def.id, def.name, { loop })
+          if (built === null) { setClipId(''); return }
+          viewer.setClip(built)
+          patchMan({ targets: viewer.getTargets() })
+          setClipId(def.id)
+          const st = viewer.clipState()
+          setClipUi({ time: st.time, duration: st.duration, playing: st.playing, speed: st.speed })
+        } catch (e) {
+          // 资产读不到 / BVH 解析失败：如实落错误（面板顶部的错误条），片段置空
+          setState({ error: e instanceof Error ? e.message : String(e) })
+          setClipId('')
+        }
+      })()
+      return
+    }
+    const built = viewer.buildClip(def.id, def.name, def.ids ?? [], def.seconds, { loop })
+    if (built === null) { setClipId(''); return }
+    viewer.setClip(built)
+    // 片段接管意图：面板的目标滑杆显示第一帧的意图
+    patchMan({ targets: viewer.getTargets() })
+    setClipId(def.id)
+    const st = viewer.clipState()
+    setClipUi({ time: st.time, duration: st.duration, playing: st.playing, speed: st.speed })
+  }
+  const toggleClipPlay = (): void => {
+    const viewer = viewerRef.current
+    if (viewer === null || clipId === '') return
+    if (viewer.clipState().playing) viewer.pauseClip()
+    else viewer.playClip()
+    const st = viewer.clipState()
+    setClipUi({ time: st.time, duration: st.duration, playing: st.playing, speed: st.speed })
+  }
+  /** 拖时间轴：规范复位后解到该时刻（同 t 必得同关节表，与播放历史无关）。 */
+  const seekClip = (t: number): void => {
+    const viewer = viewerRef.current
+    if (viewer === null || clipId === '') return
+    viewer.pauseClip()
+    viewer.seekClip(t)
+    patchMan({ targets: viewer.getTargets() })
+    const st = viewer.clipState()
+    setClipUi({ time: st.time, duration: st.duration, playing: st.playing, speed: st.speed })
+  }
+  const setClipSpeed = (speed: number): void => {
+    const viewer = viewerRef.current
+    if (viewer === null) return
+    viewer.setClipSpeed(speed)
+    setClipUi((u) => ({ ...u, speed }))
+  }
+
   const patchPrecise = (next: Partial<PreciseBodyParams>): void => {
     patchMan({ precise: { ...getState().man.precise, ...next } })
   }
@@ -310,9 +466,13 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
     const p = getState().man.precise
     patchPrecise({ sculpt: { ...p.sculpt, [key]: w } })
   }
-  const setMacro = (key: keyof PreciseBodyParams['macro'], v: number): void => {
+  const setMacro = (key: 'gender' | 'age' | 'muscle' | 'weight' | 'proportions', v: number): void => {
     const p = getState().man.precise
     patchPrecise({ macro: { ...p.macro, [key]: v } })
+  }
+  const setRace = (key: keyof RaceMix, v: number): void => {
+    const p = getState().man.precise
+    patchPrecise({ macro: { ...p.macro, race: { ...normalizeMacro(p.macro).race, [key]: v } } })
   }
   const setBreast = (key: keyof PreciseBodyParams['breast'], v: number): void => {
     const p = getState().man.precise
@@ -325,7 +485,8 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
     const targets = getState().man.targets
     if (viewer === null || targets === null) return
     const selected = getState().man.selectedEnd
-    const next: PoseTargets = { root: { ...targets.root }, effectors: { ...targets.effectors } }
+    // 展开保留骨盆 / 手型 / 平衡 / 接触等意图字段（只重建 root + effectors 会把它们抹掉）
+    const next: PoseTargets = { ...targets, root: { ...targets.root }, effectors: { ...targets.effectors } }
     const prev = next.effectors[selected] ?? {}
     const pos = { x: prev.pos?.x ?? 0, y: prev.pos?.y ?? 0, z: prev.pos?.z ?? 0 }
     pos[axis] = valueCm / 100
@@ -357,6 +518,7 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
     const viewer = viewerRef.current
     if (viewer === null || getState().man.capturing) return
     const cur = getState().man
+    const clipNow = viewer.clipState()
     patchMan({ capturing: true })
     try {
       const dataUrl = viewer.capture(cur.length, cur.ratio)
@@ -377,7 +539,10 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
         },
         measured: cur.measured.map((m) => ({ ...m })),
         // 意图目标也存进档：回放时按当前体型重解，同一个意图换个身高也是对的姿势 ✓
-        targets: toRefTargets(cur.targets),
+        // 取 viewer 当前**实际生效**的那份（播放中的片段每帧都在换意图，store 那份是旧的）
+        targets: toRefTargets(viewer.getTargets() ?? cur.targets),
+        // 连续动作（Phase 5b）：拍了片段的哪一帧要记下来，否则这一帧的姿势复现不出来
+        ...(clipNow.clipId !== null ? { clipId: clipNow.clipId, clipTime: clipNow.time } : {}),
       })
       patchMan({ capturing: false, refAbsPaths: { ...getState().man.refAbsPaths, [saved.refId]: saved.absPath } })
       await reloadRefs(api)
@@ -427,7 +592,7 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
       try {
         const viewer = viewerRef.current
         if (viewer === null) throw new Error('素体还没加载好')
-        const record = await api.readRefRecord(r.id)
+        const record = migrateRefRecord(await api.readRefRecord(r.id))
         const targets = fromRefTargets(record.targets)
         viewer.restorePose(record.joints, targets)
         // 旧档没意图：钉关节表，姿势标签置 unknown（否则姿势下拉会把它当预设重解覆盖掉）
@@ -505,12 +670,12 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
           <div className="idi-slider-row">
             <span className="idi-slider-label">性别</span>
             <div className="idi-grow">
-              <Slider aria-label="性别" min={0} max={1} step={0.02} value={man.precise.macro.gender}
+              <Slider aria-label="性别" min={0} max={1} step={0.02} value={normalizeMacro(man.precise.macro).gender}
                 onValueChange={(v) => setMacro('gender', v)} />
             </div>
-            <span className="idi-slider-val">{genderLabel(man.precise.macro.gender)}</span>
+            <span className="idi-slider-val">{genderLabel(normalizeMacro(man.precise.macro).gender)}</span>
           </div>
-          {man.precise.macro.gender > 0.02 && (
+          {normalizeMacro(man.precise.macro).gender > 0.02 && (
             <>
               <span className="idi-hint">胸型决定形状（罩杯/紧致/尖挺），胸围数值只校准尺寸。上提/下垂：左=上提，右=下垂。男性体上自动淡出。</span>
               {BREAST_SLIDERS.map((it) => (
@@ -529,17 +694,29 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
         </div>
 
         <div className="idi-sec">
-          <span className="idi-meta">宏观</span>
-          {([['age', '年龄'], ['fat', '体脂'], ['muscle', '肌肉']] as const).map(([k, label]) => (
-            <div className="idi-slider-row" key={k}>
-              <span className="idi-slider-label">{label}</span>
+          <span className="idi-meta">宏观体型（macrodetails 全族）</span>
+          <span className="idi-hint">种族 / 性别 / 年龄 / 肌肉 / 体重 / 比例各自独立归一后相乘，骨架与能力跟着体型走。身高走整体缩放（cm 精确），不做比例性身高 morph。</span>
+          {MACRO_SLIDERS.map((it) => (
+            <div className="idi-slider-row" key={it.key}>
+              <span className="idi-slider-label" title={it.hint}>{it.label}</span>
               <div className="idi-grow">
-                <Slider aria-label={label} min={0} max={1} step={0.05} value={man.precise.macro[k]}
-                  onValueChange={(v) => setMacro(k, v)} />
+                <Slider aria-label={it.label} min={0} max={1} step={0.05} value={normalizeMacro(man.precise.macro)[it.key]}
+                  onValueChange={(v) => setMacro(it.key, v)} />
               </div>
-              <span className="idi-slider-val">{man.precise.macro[k].toFixed(2)}</span>
+              <span className="idi-slider-val">{normalizeMacro(man.precise.macro)[it.key].toFixed(2)}</span>
             </div>
           ))}
+          {RACE_SLIDERS.map((it) => (
+            <div className="idi-slider-row" key={it.key}>
+              <span className="idi-slider-label">{it.label}</span>
+              <div className="idi-grow">
+                <Slider aria-label={it.label} min={0} max={1} step={0.05} value={normalizeMacro(man.precise.macro).race[it.key]}
+                  onValueChange={(v) => setRace(it.key, v)} />
+              </div>
+              <span className="idi-slider-val">{normalizeMacro(man.precise.macro).race[it.key].toFixed(2)}</span>
+            </div>
+          ))}
+          <Button variant="ghost" onClick={() => patchPrecise({ macro: { ...normalizeMacro(undefined) } })}>重置宏观</Button>
         </div>
 
         <div className="idi-sec">
@@ -602,6 +779,51 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
             ))}
           </div>
           <span className="idi-hint">语义动作只改这一条意图，其余（骨盆高度、头朝向）保留。</span>
+        </div>
+
+        <div className="idi-sec">
+          <span className="idi-meta">连续动作（意图关键帧 · 按当前体型重解）</span>
+          <div className="idi-row-wrap">
+            <Select aria-label="动作片段" value={clipId} onChange={(e) => { loadClip(e.target.value, clipLoop) }}
+              options={[
+                { value: '', label: '无（单帧姿势）' },
+                ...CLIP_LIBRARY.map((c) => ({ value: c.id, label: c.name })),
+              ]} />
+          </div>
+          {clipId !== '' && (
+            <>
+              <div className="idi-slider-row">
+                <span className="idi-slider-label">时间</span>
+                <div className="idi-grow">
+                  <Slider aria-label="片段时间（秒）" min={0} max={Math.max(0.01, clipUi.duration)} step={0.01}
+                    value={Math.min(clipUi.time, Math.max(0.01, clipUi.duration))}
+                    onValueChange={(v) => { seekClip(v) }} />
+                </div>
+                <span className="idi-slider-val">{clipUi.time.toFixed(2)}s</span>
+              </div>
+              <div className="idi-row-wrap">
+                <Button variant="primary" onClick={() => { toggleClipPlay() }}>
+                  {clipUi.playing ? '暂停' : '播放'}
+                </Button>
+                <Button variant="ghost" onClick={() => {
+                  const next = !clipLoop
+                  setClipLoop(next)
+                  loadClip(clipId, next)
+                }}>
+                  {clipLoop ? '循环：开' : '循环：关'}
+                </Button>
+                <SegmentedControl id="idi-clip-speed" label="速度" value={String(clipUi.speed)}
+                  options={CLIP_SPEEDS}
+                  onChange={(v: string) => { setClipSpeed(Number(v)) }} />
+              </div>
+              <span className="idi-hint">
+                拖时间轴 = 规范复位后解到该时刻（同 t 必得同一关节表）；手拖肢体或换预设会让片段让位。
+              </span>
+            </>
+          )}
+          {clipId === '' && (
+            <span className="idi-hint">选一个片段：帧间插值的是意图，接触 / 平衡 / 解剖限位由求解器现算。</span>
+          )}
         </div>
 
         <div className="idi-sec">

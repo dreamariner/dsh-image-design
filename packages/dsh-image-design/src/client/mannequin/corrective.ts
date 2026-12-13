@@ -29,8 +29,11 @@
 // 的反向失真）✓。
 
 import * as THREE from 'three'
-import { BONE, JOINT_NAMES, type JointName } from './body.ts'
+import {
+  BONE, JOINT_NAMES, foreArmBones, shinBones, thighBones, upperArmBones, type JointName,
+} from './body.ts'
 import type { JointRotations } from './poses.ts'
+import { dualQuatOf, type DualQuat } from './dqs.ts'
 
 /** 屈曲 bin（度）：大屈曲区间分段烘焙。低于 bind 折角的 bin 烘焙时自动跳过。
  *  首位 15°：叉腰/奔跑的肘额外折叠 ~36°（2026-11-23 实测），40° 起步的 bin
@@ -52,8 +55,16 @@ export interface CorrectiveJointSpec {
   joint: JointName
   /** 关节中心骨名（弯折点，邻域中心）。 */
   centerBone: string
-  /** 参与混合的两根骨（近端 / 远端），邻域顶点按主导骨 ∈ 此对筛选。 */
+  /** 参与混合的两根骨（近端 / 远端），方向与分层按这一对算。 */
   bones: [string, string]
+  /**
+   * 邻域顶点按「蒙皮权重里有这些骨」筛选（缺省 = bones）。
+   *
+   * 官方骨架在肢体中段多一根**扭转骨**（upperleg02 / lowerarm02 …），膝 / 肘附近的
+   * 近端顶点权重挂在扭转骨上而不是近端骨上 —— 只按 bones 筛会漏掉整个近端邻域，
+   * 矫正场缺一块（issue 010 Phase 1a）。
+   */
+  skinBones?: string[]
   /** 屈曲读出三骨链（parent→center→child），折叠角 = 骨向夹角。 */
   flexChain: [string, string, string]
   /** bin 姿势用的欧拉轴（肘实证 = z：0.58°折/° 全程单调；膝 = x 纯铰链）。 */
@@ -75,6 +86,22 @@ export interface CorrectiveInput {
   skinMatrixOf(boneIdx: number): THREE.Matrix4
   /** 摆到指定姿势（含根位复位；调用后宿主自行 updateMatrixWorld）。 */
   poseTo(joints: JointRotations): void
+  /**
+   * 惰性烘焙（球窝关节的 2D 格子）前后要摆回原姿势：返回一个「恢复」函数。
+   *
+   * 为什么需要：2D 格子有上百个，全量烘焙要 1 秒以上（morph 拖滑杆会卡），所以只在运行时
+   * 用到哪个格子烘哪个。烘焙会临时把骨架摆到格子姿势，烘完必须摆回去，否则渲染与后续读数
+   * 全错。缺省（不提供）= 不建球窝关节场（测试夹具要量肩 / 髋塌陷时必须提供）。
+   */
+  snapshotPose?(): () => void
+  /**
+   * 烘焙时量「蒙皮结果」用哪种混合公式（issue 010 Phase 4）：
+   *   · `'lbs'`（缺省）= 线性混合，矫正场按 LBS 的塌陷量烘焙；
+   *   · `'dqs'` = 双四元数混合（`dqs.ts` 同口径），矫正场按 DQS 的残余塌陷烘焙。
+   * 运行时若切 DQS，矫正层必须用 `'dqs'` 重烘 —— 用 LBS 场叠在 DQS 上会过矫
+   * （实测跪坐膝环带 1.054 = 鼓 5%）。
+   */
+  skinMode?: 'lbs' | 'dqs'
 }
 
 /** 运行时累计的骨位访问（几何折叠角读出；骨骼已摆到当前姿势）。 */
@@ -100,14 +127,18 @@ export interface CorrectiveJointField {
 export interface CorrectiveData {
   /** 关节名 → bins（度，升序）与对应位移层。 */
   perJoint: Map<string, CorrectiveJointField>
+  /** 球窝关节（肩 / 髋）的 2D 场：关节名 → 场（格子惰性烘焙）。 */
+  ball: Map<string, CorrectiveBallField>
 }
 
 const tmpV = new THREE.Vector3()
 const tmpV2 = new THREE.Vector3()
 const tmpM = new THREE.Matrix4()
+const tmpQ = new THREE.Quaternion()
 
 /** LBS 蒙皮一个顶点（模型空间）。 */
 function skinVertex(input: CorrectiveInput, i: number, bind: THREE.Vector3, out: THREE.Vector3): void {
+  if (input.skinMode === 'dqs') { skinVertexDqs(input, i, bind, out); return }
   out.set(0, 0, 0)
   for (let k = 0; k < 4; k++) {
     const w = input.skinWeight.getComponent(i, k)
@@ -116,6 +147,54 @@ function skinVertex(input: CorrectiveInput, i: number, bind: THREE.Vector3, out:
     tmpV.copy(bind).applyMatrix4(input.skinMatrixOf(b))
     out.addScaledVector(tmpV, w)
   }
+}
+
+// ── DQS 烘焙支持（issue 010 Phase 4）──────────────────────────────────────
+// 双四元数按骨缓存，姿势一变就作废（poseWith 统一走这里，保证缓存与骨矩阵同帧）。
+let dqCacheInput: CorrectiveInput | null = null
+let dqCache = new Map<number, DualQuat>()
+
+function poseWith(input: CorrectiveInput, joints: JointRotations): void {
+  input.poseTo(joints)
+  dqCacheInput = input
+  dqCache = new Map()
+}
+
+function dualQuatOfBone(input: CorrectiveInput, bone: number): DualQuat {
+  if (dqCacheInput !== input) { dqCacheInput = input; dqCache = new Map() }
+  let dq = dqCache.get(bone)
+  if (dq === undefined) {
+    dq = dualQuatOf(input.skinMatrixOf(bone))
+    dqCache.set(bone, dq)
+  }
+  return dq
+}
+
+/** DQS 蒙皮一个顶点（与 `dqs.ts` 的 `skinDualQuat` 同口径：符号对齐 + 归一化）。 */
+function skinVertexDqs(input: CorrectiveInput, i: number, bind: THREE.Vector3, out: THREE.Vector3): void {
+  let qx = 0, qy = 0, qz = 0, qw = 0
+  let dx = 0, dy = 0, dz = 0, dw = 0
+  let first = true
+  let refX = 0, refY = 0, refZ = 0, refW = 1
+  for (let k = 0; k < 4; k++) {
+    const w = input.skinWeight.getComponent(i, k)
+    if (w === 0) continue
+    const dq = dualQuatOfBone(input, input.skinIndex.getComponent(i, k))
+    if (first) { refX = dq.r.x; refY = dq.r.y; refZ = dq.r.z; refW = dq.r.w; first = false }
+    const sign = (refX * dq.r.x + refY * dq.r.y + refZ * dq.r.z + refW * dq.r.w) < 0 ? -1 : 1
+    qx += sign * w * dq.r.x; qy += sign * w * dq.r.y; qz += sign * w * dq.r.z; qw += sign * w * dq.r.w
+    dx += sign * w * dq.d.x; dy += sign * w * dq.d.y; dz += sign * w * dq.d.z; dw += sign * w * dq.d.w
+  }
+  const len = Math.hypot(qx, qy, qz, qw)
+  if (first || len < 1e-12) { out.copy(bind); return }
+  qx /= len; qy /= len; qz /= len; qw /= len
+  dx /= len; dy /= len; dz /= len; dw /= len
+  // 平移 = 2 · (q_d · conj(q_r)).xyz
+  const tx = 2 * (dw * -qx + dx * qw - dy * qz + dz * qy)
+  const ty = 2 * (dw * -qy + dx * qz + dy * qw - dz * qx)
+  const tz = 2 * (dw * -qz - dx * qy + dy * qx + dz * qw)
+  tmpV.copy(bind).applyQuaternion(tmpQ.set(qx, qy, qz, qw))
+  out.set(tmpV.x + tx, tmpV.y + ty, tmpV.z + tz)
 }
 
 /** **当前姿势**下骨的位置（模型空间）：bind 位经该骨蒙皮矩阵推导。
@@ -143,28 +222,34 @@ function flexAt(input: CorrectiveInput, spec: CorrectiveJointSpec, a: number): n
   for (const j of JOINT_NAMES) joints[j] = { x: 0, y: 0, z: 0 }
   joints[spec.joint] = { x: 0, y: 0, z: 0 }
   joints[spec.joint][spec.flexAxis] = a
-  input.poseTo(joints)
+  poseWith(input, joints)
   return flexDegOf(input, spec)
 }
 
 /**
  * 烘焙矫正位移场（确定性：同网格同权重 → 逐位一致）。
  */
-export function bakeCorrective(input: CorrectiveInput, specs: CorrectiveJointSpec[]): CorrectiveData {
+export function bakeCorrective(
+  input: CorrectiveInput,
+  specs: CorrectiveJointSpec[],
+  ballSpecs: CorrectiveBallSpec[] = BALL_CORRECTIVE_SPECS,
+): CorrectiveData {
   const perJoint = new Map<string, CorrectiveJointField>()
   for (const spec of specs) {
     const centerIdx = input.boneIndex(spec.centerBone)
     if (centerIdx < 0) continue
     const pairIdx = spec.bones.map((n) => input.boneIndex(n))
     if (pairIdx.some((i) => i < 0)) continue
-    // 邻域顶点：bind 位置距关节中心 < RADIUS，主导骨 ∈ 混合对
+    const skinIdx = (spec.skinBones ?? spec.bones).map((n) => input.boneIndex(n))
+    if (skinIdx.some((i) => i < 0)) continue
+    // 邻域顶点：bind 位置距关节中心 < RADIUS，且蒙皮权重里有 skinBones 里的骨
     const center = input.bindBonePos(centerIdx)
     const verts: number[] = []
     for (let i = 0; i < input.vertexCount; i++) {
       let inPair = false
       for (let k = 0; k < 4; k++) {
         if (input.skinWeight.getComponent(i, k) === 0) continue
-        if (pairIdx.includes(input.skinIndex.getComponent(i, k))) { inPair = true; break }
+        if (skinIdx.includes(input.skinIndex.getComponent(i, k))) { inPair = true; break }
       }
       if (!inPair) continue
       tmpV.set(input.position[i * 3], input.position[i * 3 + 1], input.position[i * 3 + 2])
@@ -174,7 +259,7 @@ export function bakeCorrective(input: CorrectiveInput, specs: CorrectiveJointSpe
     if (verts.length === 0) continue
     // 先摆回绑定态（全零表）再量 bind 基线：宿主的当前姿势不可信
     // （离线预览在求解姿势里调进来；viewer 在烘焙收尾也会重摆当前姿势）
-    input.poseTo(zeroPose())
+    poseWith(input, zeroPose())
     const bindFoldDeg = flexDegOf(input, spec)
     const bins: number[] = []
     const layers: CorrectiveLayer[] = []
@@ -186,7 +271,19 @@ export function bakeCorrective(input: CorrectiveInput, specs: CorrectiveJointSpe
     }
     if (layers.length > 0) perJoint.set(spec.joint, { bins, layers, bindFoldDeg })
   }
-  return { perJoint }
+  const ball = new Map<string, CorrectiveBallField>()
+  // 球窝场只在 **DQS** 渲染下建（2026-12-09 实测）：
+  //   · 需要 snapshotPose 才能惰性烘焙（烘完摆回原姿势），没有就整段跳过；
+  //   · LBS 下实测**过矫**：格子层的位移大（均值 14~18mm、封顶 45mm），在扭转不同的姿势上
+  //     插值会撑出去（上臂根 1.13~1.31、大腿根 1.38）。DQS 的体积损失本来就小，层位移小，
+  //     修正温和（实测肩 0.962~1.018、髋 0.996~1.004）。LBS 路径保持原样（无球窝场）。
+  if (input.snapshotPose !== undefined && input.skinMode === 'dqs') {
+    for (const spec of ballSpecs) {
+      const field = makeBallField(input, spec)
+      if (field !== null) ball.set(spec.joint, field)
+    }
+  }
+  return { perJoint, ball }
 }
 
 /**
@@ -224,7 +321,7 @@ function bakeBin(
     if (flexAt(input, spec, dir * mid) >= targetDeg) hi = mid
     else lo = mid
   }
-  input.poseTo(bindZero(spec, dir * ((lo + hi) / 2)))
+  poseWith(input, bindZero(spec, dir * ((lo + hi) / 2)))
 
   // 累计的 bind 位移（每顶点）
   const acc = new Map<number, THREE.Vector3>()
@@ -442,16 +539,21 @@ export function accumulateCorrective(
       }
     }
   }
+  for (const field of data.ball.values()) {
+    accumulateBall(field, out, ctx)
+  }
 }
 
 /** 膝的矫正规格（几何读出：髋→膝→踝三骨链；bin 在欧拉 x 上构造，纯铰链）。 */
 export const KNEE_CORRECTIVE_SPECS: CorrectiveJointSpec[] = [
   {
     joint: 'kneeL', centerBone: BONE.legL, bones: [BONE.upLegL, BONE.legL],
+    skinBones: [...thighBones('Left'), ...shinBones('Left')],
     flexChain: [BONE.upLegL, BONE.legL, BONE.footL], flexAxis: 'x',
   },
   {
     joint: 'kneeR', centerBone: BONE.legR, bones: [BONE.upLegR, BONE.legR],
+    skinBones: [...thighBones('Right'), ...shinBones('Right')],
     flexChain: [BONE.upLegR, BONE.legR, BONE.footR], flexAxis: 'x',
   },
 ]
@@ -462,10 +564,12 @@ export const KNEE_CORRECTIVE_SPECS: CorrectiveJointSpec[] = [
 export const ELBOW_CORRECTIVE_SPECS: CorrectiveJointSpec[] = [
   {
     joint: 'elbowL', centerBone: BONE.foreArmL, bones: [BONE.armL, BONE.foreArmL],
+    skinBones: [...upperArmBones('Left'), ...foreArmBones('Left')],
     flexChain: [BONE.armL, BONE.foreArmL, BONE.handL], flexAxis: 'z',
   },
   {
     joint: 'elbowR', centerBone: BONE.foreArmR, bones: [BONE.armR, BONE.foreArmR],
+    skinBones: [...upperArmBones('Right'), ...foreArmBones('Right')],
     flexChain: [BONE.armR, BONE.foreArmR, BONE.handR], flexAxis: 'z',
   },
 ]
@@ -473,3 +577,365 @@ export const ELBOW_CORRECTIVE_SPECS: CorrectiveJointSpec[] = [
 /** 规格 → 关节名反查表（accumulate 按 field 关节名找回 flexChain）。 */
 const SPEC_BY_JOINT = new Map<string, CorrectiveJointSpec>()
 for (const s of [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS]) SPEC_BY_JOINT.set(s.joint, s)
+
+// ── 球窝关节的 2D 矫正（肩 / 髋，issue 010 Phase 4 余项）──────────────────────
+//
+// 膝 / 肘是铰链：塌陷只随屈曲角变，1D bin 够用。肩 / 髋是球窝：手臂 / 大腿指向哪里都塌，
+// 实测（LBS）上臂根最差 0.886（run）、大腿根 0.856（sit），1D 键覆盖不了。所以键取两个：
+//   · 键 1 = 仰角：肢体方向与「下垂方向」（父参考系 −up）的夹角，0 = 垂下，180 = 举过头顶；
+//   · 键 2 = 方位角：肢体方向在水平面内相对「正前」的方位，0 = 前、+90 = 该侧外侧、±180 = 后。
+// 两个键都从**摆好的骨位**量（父参考系 = up 骨对 + lateral 骨对），与欧拉无关（欧拉在级联下
+// 互相污染，见文件头注）✓。
+//
+// 格子惰性烘焙：4 个关节 × 6 × 8 = 192 个格子，全量烘 1 秒以上（morph 拖滑杆会卡），
+// 改成「用到哪个烘哪个」（每格 ~5ms，一次性），靠 `CorrectiveInput.snapshotPose` 烘完摆回原姿势。
+// 每格是 (输入, 规格, i, j) 的纯函数 ⇒ 确定性 ✓。
+//
+// 修正目标与 1D 场同源：把「肢体侧邻域顶点」到远端骨段轴的垂直距离恢复到 bind 半径，
+// 再用混合蒙皮映射 B⁻¹ 拉回 bind 空间。只管肢体侧（沿肢体轴 ≥ 1.5cm 的顶点）：肩盖 / 臀
+// 不是绕肢体轴的圆柱，给它们「恢复半径」没有定义。
+
+export type CorrectiveAxis = 'x' | 'y' | 'z'
+
+export interface CorrectiveBallSpec {
+  joint: JointName
+  /** 关节中心骨（肩 = armL / 髋 = upLegL）。 */
+  centerBone: string
+  /** 远端骨（半径轴的远端：肘 / 膝）。 */
+  distalBone: string
+  /** 邻域顶点筛选骨集。 */
+  skinBones: string[]
+  /** 父参考系：up = bonePos(up[1]) − bonePos(up[0])；lateral = bonePos(lateral[1]) − bonePos(lateral[0])，指向该侧外侧。 */
+  up: [string, string]
+  lateral: [string, string]
+  /** 烘焙时摆姿势用的两个欧拉轴（求解器自己搜，不写死语义）。 */
+  axes: [CorrectiveAxis, CorrectiveAxis]
+  /** [仰角 bins, 方位角 bins]（度，升序）。 */
+  bins: [number[], number[]]
+}
+
+export interface CorrectiveBallField {
+  spec: CorrectiveBallSpec
+  bins1: number[]
+  bins2: number[]
+  /** cells[i * bins2.length + j]：undefined = 还没烘，null = 这个姿势到不了。 */
+  cells: (CorrectiveLayer | null | undefined)[]
+  /** 取格子（必要时烘焙）。 */
+  cell(i: number, j: number): CorrectiveLayer | null
+}
+
+/** 仰角 bins：15° 起步（0° 附近方位角无定义），到 165°（举过头顶）。 */
+const BALL_ELEV_BINS = [15, 45, 75, 105, 135, 165]
+/** 方位角 bins：8 个方向（−180 与 +180 是同一个方向，运行时把 > 135° 的折回 −180 侧）。 */
+const BALL_AZ_BINS = [-180, -135, -90, -45, 0, 45, 90, 135]
+/** 只管肢体侧：沿肢体轴至少 1.5cm（关节缝本身是过渡带）。 */
+const BALL_MIN_T = 0.015
+/** 单轮修正量上限（米）与一个格子层里的总位移上限（米）。 */
+const BALL_MAX_STEP = 0.03
+const BALL_MAX_TOTAL = 0.045
+
+/** 读球窝关节的两个键（度）。`pos` 给骨名 → 摆好的骨位。 */
+function ballKeysOf(
+  pos: (name: string) => THREE.Vector3,
+  spec: CorrectiveBallSpec,
+): [number, number] {
+  const up = pos(spec.up[1]).clone().sub(pos(spec.up[0])).normalize()
+  const latRaw = pos(spec.lateral[1]).clone().sub(pos(spec.lateral[0]))
+  const lat = latRaw.addScaledVector(up, -latRaw.dot(up)).normalize()
+  const fwd = new THREE.Vector3().crossVectors(lat, up).normalize()
+  const d = pos(spec.distalBone).clone().sub(pos(spec.centerBone)).normalize()
+  const elev = (Math.acos(THREE.MathUtils.clamp(-d.dot(up), -1, 1)) * 180) / Math.PI
+  const az = (Math.atan2(d.dot(lat), d.dot(fwd)) * 180) / Math.PI
+  return [elev, az]
+}
+
+function wrapDeg(d: number): number {
+  let v = d
+  while (v > 180) v -= 360
+  while (v < -180) v += 360
+  return v
+}
+
+/** 混合蒙皮映射 B = Σ wᵢ·Rᵢ（3×3）。 */
+function blendedMap(input: CorrectiveInput, i: number): THREE.Matrix3 {
+  const B = new THREE.Matrix3()
+  B.elements.fill(0)
+  const Bi = new THREE.Matrix3()
+  for (let k = 0; k < 4; k++) {
+    const w = input.skinWeight.getComponent(i, k)
+    if (w === 0) continue
+    Bi.setFromMatrix4(input.skinMatrixOf(input.skinIndex.getComponent(i, k)))
+    for (let c = 0; c < 9; c++) B.elements[c] += w * Bi.elements[c]
+  }
+  return B
+}
+
+interface BallPrep {
+  verts: number[]
+  /** 各顶点到远端骨段轴的 bind 半径。 */
+  r0: Map<number, number>
+}
+
+function ballPrep(input: CorrectiveInput, spec: CorrectiveBallSpec): BallPrep {
+  const center = input.bindBonePos(input.boneIndex(spec.centerBone))
+  const distal = input.bindBonePos(input.boneIndex(spec.distalBone))
+  const axis = distal.clone().sub(center).normalize()
+  const skinIdx = spec.skinBones.map((n) => input.boneIndex(n))
+  const verts: number[] = []
+  const r0 = new Map<number, number>()
+  const rel = new THREE.Vector3()
+  for (let i = 0; i < input.vertexCount; i++) {
+    let inSet = false
+    for (let k = 0; k < 4; k++) {
+      if (input.skinWeight.getComponent(i, k) === 0) continue
+      if (skinIdx.includes(input.skinIndex.getComponent(i, k))) { inSet = true; break }
+    }
+    if (!inSet) continue
+    rel.set(input.position[i * 3], input.position[i * 3 + 1], input.position[i * 3 + 2]).sub(center)
+    if (rel.length() > NEIGHBOR_RADIUS) continue
+    const t = rel.dot(axis)
+    if (t < BALL_MIN_T) continue
+    verts.push(i)
+    r0.set(i, rel.clone().addScaledVector(axis, -t).length())
+  }
+  return { verts, r0 }
+}
+
+/** 求「仰角 = elev、方位角 = az」的欧拉姿势：粗搜 + 有限差分牛顿。到不了返回 null。 */
+function solveBallPose(
+  input: CorrectiveInput,
+  spec: CorrectiveBallSpec,
+  elev: number,
+  az: number,
+): { a: number; b: number } | null {
+  const measure = (a: number, b: number): [number, number] => {
+    const joints = zeroPose()
+    joints[spec.joint][spec.axes[0]] = a
+    joints[spec.joint][spec.axes[1]] = b
+    poseWith(input, joints)
+    return ballKeysOf((n) => posedBonePos(input, n), spec)
+  }
+  const err = (a: number, b: number): [number, number] => {
+    const [e, z] = measure(a, b)
+    return [e - elev, wrapDeg(z - az)]
+  }
+  let bestA = 0
+  let bestB = 0
+  let bestErr = Infinity
+  const N = 8
+  for (let i = 0; i <= N; i++) {
+    for (let j = 0; j <= N; j++) {
+      const a = -Math.PI + (2 * Math.PI * i) / N
+      const b = -Math.PI + (2 * Math.PI * j) / N
+      const [de, dz] = err(a, b)
+      const n = Math.hypot(de, dz)
+      if (n < bestErr) { bestErr = n; bestA = a; bestB = b }
+    }
+  }
+  let a = bestA
+  let b = bestB
+  for (let it = 0; it < 14; it++) {
+    const [e0, z0] = err(a, b)
+    if (Math.hypot(e0, z0) < 0.75) break
+    const h = 0.02
+    const [ea, za] = err(a + h, b)
+    const [eb, zb] = err(a, b + h)
+    const j11 = (ea - e0) / h
+    const j12 = (eb - e0) / h
+    const j21 = (za - z0) / h
+    const j22 = (zb - z0) / h
+    const det = j11 * j22 - j12 * j21
+    if (Math.abs(det) < 1e-6) break
+    let da = -(j22 * e0 - j12 * z0) / det
+    let db = -(-j21 * e0 + j11 * z0) / det
+    const step = Math.hypot(da, db)
+    if (step > 0.5) { da *= 0.5 / step; db *= 0.5 / step }
+    a += da
+    b += db
+  }
+  const [e1, z1] = err(a, b)
+  if (Math.hypot(e1, z1) > 3) return null
+  return { a, b }
+}
+
+function bakeBallCell(
+  input: CorrectiveInput,
+  spec: CorrectiveBallSpec,
+  prep: BallPrep,
+  elev: number,
+  az: number,
+): CorrectiveLayer | null {
+  if (prep.verts.length === 0) return null
+  const sol = solveBallPose(input, spec, elev, az)
+  if (sol === null) return null
+  const joints = zeroPose()
+  joints[spec.joint][spec.axes[0]] = sol.a
+  joints[spec.joint][spec.axes[1]] = sol.b
+  poseWith(input, joints)
+  const acc = new Map<number, THREE.Vector3>()
+  for (let iter = 0; iter < BAKE_ITERS; iter++) {
+    const a = posedBonePos(input, spec.centerBone)
+    const b = posedBonePos(input, spec.distalBone)
+    const ab = b.clone().sub(a).normalize()
+    for (const i of prep.verts) {
+      const bind = new THREE.Vector3(input.position[i * 3], input.position[i * 3 + 1], input.position[i * 3 + 2])
+      const d = acc.get(i)
+      if (d !== undefined) bind.add(d)
+      skinVertex(input, i, bind, tmpV2)
+      const lbs = tmpV2.clone()
+      const t = lbs.clone().sub(a).dot(ab)
+      const perp = lbs.clone().sub(a).addScaledVector(ab, -t)
+      const r1 = perp.length()
+      const r0 = prep.r0.get(i)!
+      // ⚠ 三道闸（2026-12-09 实测必需；1D 场用不着，球窝关节用得着）：
+      //   ① 蒙皮后落到轴附近的顶点（r1 < 0.35·r0）没有「径向」可言 —— 实测这里会算出
+      //      491mm 的位移（r1 → 0 时 (r0 − r1)/r1 发散）；
+      //   ② 单轮修正量封顶 30mm（球窝的大 swing 会让某些顶点一步要挪几厘米）；
+      //   ③ 混合蒙皮映射 B = Σ w·Rᵢ 病态（|det| < 0.25）时 B⁻¹ 会放大几十倍，跳过该顶点。
+      if (r1 < 0.35 * r0) continue
+      const delta = perp.multiplyScalar((r0 - r1) / r1)
+      if (delta.length() > BALL_MAX_STEP) delta.setLength(BALL_MAX_STEP)
+      const B = blendedMap(input, i)
+      if (Math.abs(B.determinant()) < 0.25) continue
+      const dBind = delta.applyMatrix3(B.invert())
+      const prev = acc.get(i)
+      if (prev === undefined) acc.set(i, dBind)
+      else prev.add(dBind)
+    }
+  }
+  const R_INNER = NEIGHBOR_RADIUS * 0.75
+  const center = input.bindBonePos(input.boneIndex(spec.centerBone))
+  const indices: number[] = []
+  const offsets: number[] = []
+  for (const [i, d] of acc) {
+    const dist = new THREE.Vector3(input.position[i * 3], input.position[i * 3 + 1], input.position[i * 3 + 2])
+      .distanceTo(center)
+    const t = THREE.MathUtils.clamp((dist - R_INNER) / (NEIGHBOR_RADIUS - R_INNER), 0, 1)
+    const fade = 1 - t * t * (3 - 2 * t)
+    const f = d.multiplyScalar(fade)
+    if (f.length() > BALL_MAX_TOTAL) f.setLength(BALL_MAX_TOTAL)
+    if (f.length() < MIN_DELTA) continue
+    indices.push(i)
+    offsets.push(f.x, f.y, f.z)
+  }
+  if (indices.length === 0) return null
+  return { indices: new Int32Array(indices), offsets: new Float32Array(offsets) }
+}
+
+/** 把 v 插进升序 bins（与已有 bin 相差 < 3° 时不插）。 */
+function mergeBins(bins: number[], v: number): number[] {
+  if (bins.some((b) => Math.abs(b - v) < 3)) return bins.slice()
+  return [...bins, v].sort((x, y) => x - y)
+}
+
+function makeBallField(input: CorrectiveInput, spec: CorrectiveBallSpec): CorrectiveBallField | null {
+  if (input.boneIndex(spec.centerBone) < 0 || input.boneIndex(spec.distalBone) < 0) return null
+  if (spec.skinBones.some((n) => input.boneIndex(n) < 0)) return null
+  const prep = ballPrep(input, spec)
+  if (prep.verts.length === 0) return null
+  // 把 bind 姿势的键插进 bins：否则绑定姿态落在两个格子之间，插值会把邻居格子的位移漏进来
+  // （实测 a-pose 环带被撑到 1.509）。有了 bind 键这一格，静止姿态的修正量才是 0 ✓。
+  poseWith(input, zeroPose())
+  const [bindElev, bindAz] = ballKeysOf((n) => posedBonePos(input, n), spec)
+  const bins1 = mergeBins(spec.bins[0], bindElev)
+  const bins2 = mergeBins(spec.bins[1], bindAz)
+  const cells: (CorrectiveLayer | null | undefined)[] = new Array(bins1.length * bins2.length).fill(undefined)
+  const field: CorrectiveBallField = {
+    spec,
+    bins1,
+    bins2,
+    cells,
+    cell(i: number, j: number): CorrectiveLayer | null {
+      const k = i * bins2.length + j
+      const cur = cells[k]
+      if (cur !== undefined) return cur
+      const restore = input.snapshotPose?.()
+      const layer = bakeBallCell(input, spec, prep, bins1[i], bins2[j])
+      restore?.()
+      dqCacheInput = null
+      cells[k] = layer
+      return layer
+    },
+  }
+  return field
+}
+
+/** 在升序 bins 里定位：返回 [lo, hi, t]（超出两端时夹住）。 */
+function locateBin(bins: number[], v: number): [number, number, number] {
+  const last = bins.length - 1
+  if (v <= bins[0]) return [0, 0, 0]
+  if (v >= bins[last]) return [last, last, 0]
+  for (let b = 0; b < last; b++) {
+    if (v >= bins[b] && v <= bins[b + 1]) {
+      return [b, b + 1, (v - bins[b]) / (bins[b + 1] - bins[b])]
+    }
+  }
+  return [last, last, 0]
+}
+
+function accumulateBall(
+  field: CorrectiveBallField,
+  out: Map<number, THREE.Vector3>,
+  ctx: CorrectiveAngleCtx,
+): void {
+  const [elev, azRaw] = ballKeysOf((n) => ctx.bonePos(n), field.spec)
+  if (elev < field.bins1[0]) return // 小角度不修（与 1D 场一致）
+  // 方位角 > 最大 bin 时折回 −180 侧（−180 与 +180 是同一个方向）
+  const az = azRaw > field.bins2[field.bins2.length - 1] ? azRaw - 360 : azRaw
+  const [i0, i1, t1] = locateBin(field.bins1, elev)
+  const [j0, j1, t2] = locateBin(field.bins2, az)
+  const sum = new Map<number, THREE.Vector3>()
+  const corners: [number, number, number][] = [
+    [i0, j0, (1 - t1) * (1 - t2)],
+    [i1, j0, t1 * (1 - t2)],
+    [i0, j1, (1 - t1) * t2],
+    [i1, j1, t1 * t2],
+  ]
+  for (const [ci, cj, w] of corners) {
+    if (w <= 1e-6) continue
+    const layer = field.cell(ci, cj)
+    if (layer === null) continue
+    for (let k = 0; k < layer.indices.length; k++) {
+      const idx = layer.indices[k]
+      const v = sum.get(idx)
+      const o = new THREE.Vector3(
+        layer.offsets[k * 3] * w, layer.offsets[k * 3 + 1] * w, layer.offsets[k * 3 + 2] * w,
+      )
+      if (v === undefined) sum.set(idx, o)
+      else v.add(o)
+    }
+  }
+  for (const [idx, o] of sum) {
+    const ex = out.get(idx)
+    if (ex === undefined) out.set(idx, o)
+    else ex.add(o)
+  }
+}
+
+/** 肩 / 髋的 2D 矫正规格（issue 010 Phase 4 余项）。 */
+export const BALL_CORRECTIVE_SPECS: CorrectiveBallSpec[] = [
+  {
+    joint: 'shoulderL', centerBone: BONE.armL, distalBone: BONE.foreArmL,
+    skinBones: [...upperArmBones('Left'), BONE.clavicleL, BONE.scapulaL],
+    up: [BONE.spine3, BONE.neck], lateral: [BONE.armR, BONE.armL], axes: ['x', 'z'],
+    bins: [BALL_ELEV_BINS, BALL_AZ_BINS],
+  },
+  {
+    joint: 'shoulderR', centerBone: BONE.armR, distalBone: BONE.foreArmR,
+    skinBones: [...upperArmBones('Right'), BONE.clavicleR, BONE.scapulaR],
+    up: [BONE.spine3, BONE.neck], lateral: [BONE.armL, BONE.armR], axes: ['x', 'z'],
+    bins: [BALL_ELEV_BINS, BALL_AZ_BINS],
+  },
+  {
+    joint: 'hipL', centerBone: BONE.upLegL, distalBone: BONE.legL,
+    skinBones: [...thighBones('Left'), BONE.pelvisL],
+    up: [BONE.hips, BONE.spine], lateral: [BONE.upLegR, BONE.upLegL], axes: ['x', 'z'],
+    bins: [BALL_ELEV_BINS, BALL_AZ_BINS],
+  },
+  {
+    joint: 'hipR', centerBone: BONE.upLegR, distalBone: BONE.legR,
+    skinBones: [...thighBones('Right'), BONE.pelvisR],
+    up: [BONE.hips, BONE.spine], lateral: [BONE.upLegL, BONE.upLegR], axes: ['x', 'z'],
+    bins: [BALL_ELEV_BINS, BALL_AZ_BINS],
+  },
+]

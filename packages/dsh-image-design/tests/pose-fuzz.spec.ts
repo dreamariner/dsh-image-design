@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
-import { loadRigFixture } from './helpers/rig-fixture.ts'
+import { fixtureMetrics, loadRigFixture } from './helpers/rig-fixture.ts'
 import { runFuzz, summarize, mulberry32, randomTargetOf, runFuzzCase, morphedFixture, randomBodyParams } from './helpers/pose-fuzz.ts'
 import { computeBodyMetrics } from '../src/client/mannequin/targets.ts'
 import { createSolverHostFixture } from './helpers/solver-host.ts'
@@ -20,9 +20,33 @@ const fx = loadRigFixture()
 //   手臂穿深 max 55.4mm（目标空间补丁类的覆盖缺口）、下肢穿深 max 98.3mm
 //   （下肢完全没有接触约束）、脚下探 −117.7mm（goal 投影没有地面项）。
 //   这三个数就是 Phase 1/3a/3b 要消灭的三个类 ✓。
-const GATE_ARM_MM = 62 // 2026-11-23：腕总折角上限 45°（WRIST_LIMITS）让 fuzz 手朝向移了几度，穿深类峰值 57.3→60.1（同一云覆盖缺口类），余量重排
-const GATE_LEG_MM = 100
-const GATE_FOOT_MM = 140
+// 2026-12-11 按实测收紧（上一批修完求解器 + 肩 / 髋关节区从审计里剔除之后）：
+//   手臂链 max 34.9mm（基体 case-13）/ 21.1mm（随机体型 case-0）⇒ 62 → 45
+//   手 max 1.3mm（基体）/ 17.8mm（随机体型 case-0）⇒ 30 → 25
+const GATE_ARM_MM = 45
+// 下肢**硬接触**（腿 vs 对侧大腿、小腿 / 足 vs 躯干与对侧大腿；骨对骨）：
+// 2026-12-11 拆出软组织类之后单独把关。腿间接触修正落地前后实测：
+//   修前：随机体型 case-1 大腿互相陷进 23.0 / 22.2mm、小腿陷进对侧大腿 51.5mm
+//   修后：全 36 例最大 **4.4mm**（基体 24 例全 0）⇒ 门禁 8mm
+const GATE_LEG_HARD_MM = 8
+// 大腿 vs 躯干（髋褶 / 腹部软组织压缩，不是穿模）：门禁量**占躯干半径的比例**，
+// 与体型大小无关。实测（2026-12-11）：基体最大 39.9mm（34% 半径）、随机体型最大
+// 69.7mm（50% 半径）⇒ 门禁 55%。绝对毫米数只做报告：腹部能被压扁几厘米是生理事实
+// （坐姿大腿入腹 37.1mm、抱膝更深），但大腿不该越过躯干半径的一半太多 —— 体干有
+// 压不扁的核心。
+const GATE_BELLY_FRAC = 0.55
+// 脚离地门禁：2026-12-10 从 140mm 收到 20mm。
+//   之前是 140mm：脚尖扎地 109mm 一直没人管（门禁太松放过了）。
+//   根因：脚底的地面抬升是**比例项加在原始意图目标上**，目标每子步从意图重解析 ⇒
+//   不动点只补回赤字的 1/3（goal = raw + 0.25·dig）⇒ 扎地一直在。
+//   改成**累积积分器**（+ 改善即收 + 1mm 死区）后实测基体 24 例最差 −5.5mm、
+//   随机体型 12 例最差 −5.7mm ⇒ 门禁收到 20mm（余量 3.5 倍）。
+const GATE_FOOT_MM = 20
+// 手臂链与**手**分开把关（issue 010 Phase 3b）：链的穿深由肘位决定、手的穿深由目标投影
+// 与指尖避让决定，混在一个门禁里会互相掩盖。实测（2026-12-08）：链 max 36.3 / 23.3mm，
+// 手 max 8.0 / 14.0mm —— 手这一档余量给到 30mm，专拦「链让开了、手扎进去」这类回归
+// （半径口径实验里手入大腿到过 66mm）。
+const GATE_HAND_MM = 25
 
 describe('姿势 fuzz：预设之外的组合空间（真网格审计）', () => {
   it('基体型 24 例：手臂/下肢穿深与脚离地在门禁内', () => {
@@ -30,12 +54,18 @@ describe('姿势 fuzz：预设之外的组合空间（真网格审计）', () =>
     const report = summarize(results)
     console.log(`[pose-fuzz 基线]\n${report}`)
     for (const r of results) {
+      // 落定率 100%（issue 010 Phase 3c）：不落定 = 撞到子步上限，姿势还在漂，门禁读数不可信
+      expect(r.settled, `${r.id} 不落定`).toBe(true)
       expect(r.armPen.maxPen, `${r.id} 手臂穿深 ${(r.armPen.maxPen * 1000).toFixed(1)}mm（${r.armPen.label}）`)
         .toBeLessThanOrEqual(GATE_ARM_MM / 1000)
-      expect(r.legPen, `${r.id} 下肢穿深 ${(r.legPen * 1000).toFixed(1)}mm（${r.legPenLabel}）`)
-        .toBeLessThanOrEqual(GATE_LEG_MM / 1000)
+      expect(r.legPen, `${r.id} 下肢硬接触穿深 ${(r.legPen * 1000).toFixed(1)}mm（${r.legPenLabel}）`)
+        .toBeLessThanOrEqual(GATE_LEG_HARD_MM / 1000)
+      expect(r.bellyFrac, `${r.id} 大腿入腹 ${(r.bellyPen * 1000).toFixed(1)}mm（占躯干半径 ${(r.bellyFrac * 100).toFixed(0)}%，${r.bellyLabel}）`)
+        .toBeLessThanOrEqual(GATE_BELLY_FRAC)
       expect(r.footClearance, `${r.id} 脚离地 ${(r.footClearance * 1000).toFixed(1)}mm`)
         .toBeGreaterThanOrEqual(-GATE_FOOT_MM / 1000)
+      expect(r.armPen.handPen, `${r.id} 手穿深 ${(r.armPen.handPen * 1000).toFixed(1)}mm（${r.armPen.handLabel}）`)
+        .toBeLessThanOrEqual(GATE_HAND_MM / 1000)
     }
   }, 120_000)
 
@@ -44,10 +74,15 @@ describe('姿势 fuzz：预设之外的组合空间（真网格审计）', () =>
     const report = summarize(results)
     console.log(`[pose-fuzz 体型]\n${report}`)
     for (const r of results) {
+      expect(r.settled, `${r.id} 不落定`).toBe(true)
       expect(r.armPen.maxPen, `${r.id} 手臂穿深 ${(r.armPen.maxPen * 1000).toFixed(1)}mm（${r.armPen.label}）`)
         .toBeLessThanOrEqual(GATE_ARM_MM / 1000)
-      expect(r.legPen, `${r.id} 下肢穿深 ${(r.legPen * 1000).toFixed(1)}mm（${r.legPenLabel}）`)
-        .toBeLessThanOrEqual(GATE_LEG_MM / 1000)
+      expect(r.legPen, `${r.id} 下肢硬接触穿深 ${(r.legPen * 1000).toFixed(1)}mm（${r.legPenLabel}）`)
+        .toBeLessThanOrEqual(GATE_LEG_HARD_MM / 1000)
+      expect(r.bellyFrac, `${r.id} 大腿入腹 ${(r.bellyPen * 1000).toFixed(1)}mm（占躯干半径 ${(r.bellyFrac * 100).toFixed(0)}%，${r.bellyLabel}）`)
+        .toBeLessThanOrEqual(GATE_BELLY_FRAC)
+      expect(r.armPen.handPen, `${r.id} 手穿深 ${(r.armPen.handPen * 1000).toFixed(1)}mm（${r.armPen.handLabel}）`)
+        .toBeLessThanOrEqual(GATE_HAND_MM / 1000)
     }
   }, 120_000)
 
@@ -55,7 +90,7 @@ describe('姿势 fuzz：预设之外的组合空间（真网格审计）', () =>
     const run = (): string => {
       const rng = mulberry32(777)
       const { host } = createSolverHostFixture(fx)
-      const metrics = computeBodyMetrics((nm) => fx.bindWorld.get(nm)?.clone() ?? new THREE.Vector3())
+      const metrics = fixtureMetrics(fx)
       const parts = [1, 2, 3].map((i) => {
         const targets = randomTargetOf(rng, metrics)
         const r = runFuzzCase(fx, host, metrics, `d-${i}`, targets)

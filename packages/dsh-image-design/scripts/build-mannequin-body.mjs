@@ -1,22 +1,31 @@
-// 素体人偶资产构建：MakeHuman 基础网格 → 自建骨架 + 蒙皮权重 → 带蒙皮的 GLB。
+// 素体人偶资产构建：MakeHuman 基础网格 + **官方骨架** + **官方权重** → 带蒙皮的 GLB。
 //
-// 为什么自己建骨架：Mixamo 现成骨架绑的是「机械分段」人偶（X Bot），换成真人身体
-// 后骨骼位置不再适用；MakeHuman 的 base.obj 里带 `joint-*` 辅助球，正好是解剖关节
-// 标记，直接拿来摆骨。
+// 为什么换成官方骨架（issue 010 Phase 1a）：
+//   · 自建 28 骨把关节中心写死成 base.obj 的地标，morph 不动骨架 ⇒ 腿变长、肩变宽时
+//     枢轴不动，弯腿在错误的位置折（根因 1）。
+//   · 官方 default.mhskel 的每个关节是**顶点索引数组**，关节中心 = 该顶点组的均值；
+//     MakeHuman 的 morph 目标本身会位移这些顶点 ⇒ 关节中心随体型自动跟随。
+//   · 官方 default_weights.mhw 是逐骨权重，含扭转骨（upperarm02 / lowerarm02 /
+//     upperleg02 / lowerleg02）与手指 / 脚趾骨；自算的 1/d³ 距离权重有 48% 泄漏顶点。
 //
 // 资产出处（CC0，可商用）：
 //   MakeHuman 基础网格 hm08，https://github.com/makehumancommunity/makehuman
 //   commit a8bc2d54ff0ac92e78ff71431b1023eda42bf482
 //   data/3dobjs/base.obj（文件头写明 2020 年 9 月以 CC0 释出）
+//   data/rigs/default.mhskel（文件内 license: "CC0"）
+//   data/rigs/default_weights.mhw（文件内 license: "CC0"）
 //
 // 流程：
-//   1) 读 base.obj：只取 `body` 组的面（丢掉 helper-tights / 睫毛 / joint 辅助球）
-//   2) 读 `joint-*` 组球心 → 骨架关节点
-//   3) 建 28 根骨（平移静止姿态，局部旋转为单位阵）
-//   4) 顶点→骨段距离权重（取前 4 根归一化，再做一次邻域平滑）
-//   5) gltf-transform 写 GLB：POSITION / NORMAL / JOINTS_0 / WEIGHTS_0 + skin
+//   1) 读 base.obj：全部 19158 顶点 + body 组的面（helper / joint 立方体无面）
+//   2) 读 default.mhskel / default_weights.mhw
+//   3) 取骨子集（101 根官方骨 + 5 根合成叶子骨），官方名 → 运行时名
+//   4) 关节位置 = 关节顶点组的均值（morph 后可按同一顶点组重算 ⇒ 关节跟随体型）
+//   5) 权重：官方逐骨权重；被删骨（面部 / 舌 / 眼 / 乳房 / root）的权重并入最近的
+//      保留祖先骨；每顶点取前 4 根归一化
+//   6) 法线（面积加权）
+//   7) 写 GLB（节点只有平移；关节顶点组写进节点 extras，运行时读 userData）
 //
-// 用法：node scripts/build-mannequin-body.mjs [in.obj] [out.glb]
+// 用法：node scripts/build-mannequin-body.mjs [in.obj] [out.glb] [mhskel] [mhw]
 
 import { Document, NodeIO, VertexLayout } from '@gltf-transform/core'
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
@@ -26,341 +35,281 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const inPath = process.argv[2] ?? join(here, '..', 'assets', 'makehuman-base.obj')
 const outPath = process.argv[3] ?? join(here, '..', 'assets', 'mannequin-body.glb')
+const skelPath = process.argv[4] ?? join(here, '..', 'assets', 'makehuman-rig', 'default.mhskel')
+const weightsPath = process.argv[5] ?? join(here, '..', 'assets', 'makehuman-rig', 'default_weights.mhw')
 
-if (!existsSync(inPath)) {
-  console.error(`找不到源网格：${inPath}\n用 scripts/fetch-makehuman-base.mjs 拉取。`)
-  process.exit(1)
+for (const [p, hint] of [
+  [inPath, '用 scripts/fetch-makehuman-base.mjs 拉取'],
+  [skelPath, '用 scripts/fetch-makehuman-rig.mjs 拉取'],
+  [weightsPath, '用 scripts/fetch-makehuman-rig.mjs 拉取'],
+]) {
+  if (!existsSync(p)) {
+    console.error(`找不到输入：${p}\n${hint}`)
+    process.exit(1)
+  }
 }
 
 // ── 1) 解析 OBJ ────────────────────────────────────────────────────────────
 const verts = []
 const faces = []
-const jointGroups = new Map()
+const bodyVerts = new Set()
 let group = ''
 for (const line of readFileSync(inPath, 'utf8').split('\n')) {
   if (line.startsWith('g ')) {
     group = line.trim().slice(2)
-    if (group.startsWith('joint-') && !jointGroups.has(group)) jointGroups.set(group, [])
   } else if (line.startsWith('v ')) {
     const p = line.trim().split(/\s+/)
     verts.push([Number(p[1]), Number(p[2]), Number(p[3])])
-  } else if (line.startsWith('f ')) {
-    if (group === 'body') {
-      const idx = line.trim().split(/\s+/).slice(1).map((t) => Number(t.split('/')[0]) - 1)
-      for (let i = 1; i + 1 < idx.length; i++) faces.push([idx[0], idx[i], idx[i + 1]])
-    } else if (group.startsWith('joint-')) {
-      for (const t of line.trim().split(/\s+/).slice(1)) jointGroups.get(group).push(Number(t.split('/')[0]) - 1)
-    }
+  } else if (line.startsWith('f ') && group === 'body') {
+    const idx = line.trim().split(/\s+/).slice(1).map((t) => Number(t.split('/')[0]) - 1)
+    for (let i = 1; i + 1 < idx.length; i++) faces.push([idx[0], idx[i], idx[i + 1]])
+    for (const i of idx) bodyVerts.add(i)
   }
 }
 if (verts.length === 0 || faces.length === 0) throw new Error('OBJ 解析为空')
-console.log(`[build] 顶点 ${verts.length} / 三角面 ${faces.length}`)
-
-// ── 2) 关节地标（joint-* 球心）─────────────────────────────────────────────
-const landmarks = new Map()
-for (const [name, ids] of jointGroups) {
-  if (ids.length === 0) continue
-  const c = [0, 0, 0]
-  for (const i of ids) { c[0] += verts[i][0]; c[1] += verts[i][1]; c[2] += verts[i][2] }
-  landmarks.set(name, c.map((v) => v / ids.length))
+// body 组是前 N 个连续顶点（MakeHuman HM08 的约定；N = 13380）。helper / joint 立方体
+// 在 N 之后：它们没有面，但**必须留在顶点数组里** —— 关节中心靠它们的形变后位置重算。
+const bodyVertexCount = Math.max(...bodyVerts) + 1
+if (bodyVerts.size !== bodyVertexCount) {
+  throw new Error(`body 顶点不是从 0 起的连续块：${bodyVerts.size} 个 / 最大下标 ${bodyVertexCount - 1}`)
 }
-const lm = (name) => {
-  const p = landmarks.get(name)
-  if (p === undefined) throw new Error(`缺少关节地标：${name}`)
-  return p
+console.log(`[build] 顶点 ${verts.length}（body ${bodyVertexCount}）/ 三角面 ${faces.length}`)
+
+// ── 2) 官方骨架与权重 ──────────────────────────────────────────────────────
+const skel = JSON.parse(readFileSync(skelPath, 'utf8'))
+const weightsFile = JSON.parse(readFileSync(weightsPath, 'utf8'))
+if (skel.license !== 'CC0' || weightsFile.license !== 'CC0') {
+  throw new Error(`骨架 / 权重许可不是 CC0：${skel.license} / ${weightsFile.license}`)
+}
+const officialBones = skel.bones
+const officialJoints = skel.joints
+const officialWeights = weightsFile.weights
+
+// ── 3) 骨子集与命名（官方名 → 运行时名）────────────────────────────────────
+//   运行时沿用 mixamorig 风格命名（rig.ts / body.ts 的既有词汇），官方名记在 extras。
+//   子集：脊柱 5 + 颈 3 + 头（中央）+ 每侧 锁骨 / 肩胛 / 上臂 2 / 前臂 2 / 腕 /
+//   掌骨 4 / 手指 15 / 骨盆 / 大腿 2 / 小腿 2 / 足 / 脚趾 14。
+//   去掉：面部 / 舌 / 眼 / 乳房 / special* / root（root 的权重并入 Hips）。
+const CENTRAL = {
+  spine05: 'mixamorigHips',
+  spine04: 'mixamorigSpine',
+  spine03: 'mixamorigSpine1',
+  spine02: 'mixamorigSpine2',
+  spine01: 'mixamorigSpine3',
+  neck01: 'mixamorigNeck',
+  neck02: 'mixamorigNeck1',
+  neck03: 'mixamorigNeck2',
+  head: 'mixamorigHead',
+}
+const PER_SIDE = {
+  clavicle: 'Shoulder',
+  shoulder01: 'Scapula',
+  upperarm01: 'Arm',
+  upperarm02: 'ArmTwist',
+  lowerarm01: 'ForeArm',
+  lowerarm02: 'ForeArmTwist',
+  wrist: 'Hand',
+  metacarpal1: 'HandIndexMeta',
+  metacarpal2: 'HandMiddleMeta',
+  metacarpal3: 'HandRingMeta',
+  metacarpal4: 'HandPinkyMeta',
+  'finger1-1': 'HandThumb1',
+  'finger1-2': 'HandThumb2',
+  'finger1-3': 'HandThumb3',
+  'finger2-1': 'HandIndex1',
+  'finger2-2': 'HandIndex2',
+  'finger2-3': 'HandIndex3',
+  'finger3-1': 'HandMiddle1',
+  'finger3-2': 'HandMiddle2',
+  'finger3-3': 'HandMiddle3',
+  'finger4-1': 'HandRing1',
+  'finger4-2': 'HandRing2',
+  'finger4-3': 'HandRing3',
+  'finger5-1': 'HandPinky1',
+  'finger5-2': 'HandPinky2',
+  'finger5-3': 'HandPinky3',
+  pelvis: 'Pelvis',
+  upperleg01: 'UpLeg',
+  upperleg02: 'UpLegTwist',
+  lowerleg01: 'Leg',
+  lowerleg02: 'LegTwist',
+  foot: 'Foot',
+  'toe1-1': 'ToeBig1',
+  'toe1-2': 'ToeBig2',
+  'toe2-1': 'ToeIndex1',
+  'toe2-2': 'ToeIndex2',
+  'toe2-3': 'ToeIndex3',
+  'toe3-1': 'ToeMiddle1',
+  'toe3-2': 'ToeMiddle2',
+  'toe3-3': 'ToeMiddle3',
+  'toe4-1': 'ToeRing1',
+  'toe4-2': 'ToeRing2',
+  'toe4-3': 'ToeRing3',
+  'toe5-1': 'ToePinky1',
+  'toe5-2': 'ToePinky2',
+  'toe5-3': 'ToePinky3',
+}
+const SIDES = ['L', 'R']
+/** 官方骨名 → 运行时骨名（只含保留的骨）。 */
+const kept = new Map()
+for (const [official, runtime] of Object.entries(CENTRAL)) kept.set(official, runtime)
+for (const side of SIDES) {
+  for (const [official, suffix] of Object.entries(PER_SIDE)) {
+    const name = `${official}.${side}`
+    // 大脚趾只有两节（toe1-3 不存在），按实际存在与否收录。
+    if (officialBones[name] === undefined) continue
+    kept.set(name, `mixamorig${side === 'L' ? 'Left' : 'Right'}${suffix}`)
+  }
 }
 
-// ── 3) 骨架定义（MakeHuman 单位 = 分米；角色左 = +x，面朝 +z）───────────────
-//   名称沿用 mixamorig 风格（与既有 rig.ts 的语义一致），但静止姿态是 A-pose（手臂
-//   自然下垂约 40°），所以不再需要「落臂补偿」。
-const DM = 0.1 // 分米 → 米
-/** 骨：名称 / 父骨 / 关节点来源（local = 相对父骨的偏移量纲为绝对坐标） */
-const BONES = [
-  { name: 'mixamorigHips', parent: null, at: lm('joint-pelvis') },
-  { name: 'mixamorigSpine', parent: 'mixamorigHips', at: lm('joint-spine-4') },
-  { name: 'mixamorigSpine1', parent: 'mixamorigSpine', at: lm('joint-spine-3') },
-  { name: 'mixamorigSpine2', parent: 'mixamorigSpine1', at: lm('joint-spine-2') },
-  { name: 'mixamorigSpine3', parent: 'mixamorigSpine2', at: lm('joint-spine-1') },
-  { name: 'mixamorigNeck', parent: 'mixamorigSpine3', at: lm('joint-neck') },
-  { name: 'mixamorigHead', parent: 'mixamorigNeck', at: lm('joint-head') },
-  { name: 'mixamorigHeadTop', parent: 'mixamorigHead', at: lm('joint-head-2') },
-  { name: 'mixamorigLeftShoulder', parent: 'mixamorigSpine3', at: lm('joint-l-clavicle') },
-  { name: 'mixamorigLeftArm', parent: 'mixamorigLeftShoulder', at: lm('joint-l-shoulder') },
-  { name: 'mixamorigLeftForeArm', parent: 'mixamorigLeftArm', at: lm('joint-l-elbow') },
-  { name: 'mixamorigLeftHand', parent: 'mixamorigLeftForeArm', at: lm('joint-l-hand') },
-  { name: 'mixamorigLeftHandEnd', parent: 'mixamorigLeftHand', at: lm('joint-l-hand-3') },
-  { name: 'mixamorigRightShoulder', parent: 'mixamorigSpine3', at: lm('joint-r-clavicle') },
-  { name: 'mixamorigRightArm', parent: 'mixamorigRightShoulder', at: lm('joint-r-shoulder') },
-  { name: 'mixamorigRightForeArm', parent: 'mixamorigRightArm', at: lm('joint-r-elbow') },
-  { name: 'mixamorigRightHand', parent: 'mixamorigRightForeArm', at: lm('joint-r-hand') },
-  { name: 'mixamorigRightHandEnd', parent: 'mixamorigRightHand', at: lm('joint-r-hand-3') },
-  { name: 'mixamorigLeftUpLeg', parent: 'mixamorigHips', at: lm('joint-l-upper-leg') },
-  { name: 'mixamorigLeftLeg', parent: 'mixamorigLeftUpLeg', at: lm('joint-l-knee') },
-  { name: 'mixamorigLeftFoot', parent: 'mixamorigLeftLeg', at: lm('joint-l-ankle') },
-  { name: 'mixamorigLeftToeBase', parent: 'mixamorigLeftFoot', at: lm('joint-l-foot-1') },
-  { name: 'mixamorigLeftToeEnd', parent: 'mixamorigLeftToeBase', at: lm('joint-l-foot-2') },
-  { name: 'mixamorigRightUpLeg', parent: 'mixamorigHips', at: lm('joint-r-upper-leg') },
-  { name: 'mixamorigRightLeg', parent: 'mixamorigRightUpLeg', at: lm('joint-r-knee') },
-  { name: 'mixamorigRightFoot', parent: 'mixamorigRightLeg', at: lm('joint-r-ankle') },
-  { name: 'mixamorigRightToeBase', parent: 'mixamorigRightFoot', at: lm('joint-r-foot-1') },
-  { name: 'mixamorigRightToeEnd', parent: 'mixamorigRightToeBase', at: lm('joint-r-foot-2') },
+/** 官方骨的运行时父骨名：最近的保留祖先；root 被丢弃，spine05 与 pelvis 改挂。 */
+function runtimeParent(official) {
+  if (official === 'spine05') return null
+  if (official === 'pelvis.L' || official === 'pelvis.R') return CENTRAL.spine05
+  let p = officialBones[official]?.parent ?? null
+  while (p !== null && p !== undefined) {
+    if (kept.has(p)) return kept.get(p)
+    p = officialBones[p]?.parent ?? null
+  }
+  throw new Error(`官方骨 ${official} 没有可用的保留祖先`)
+}
+
+/** 骨定义：运行时名 / 官方名 / 父骨 / head 与 tail 的顶点组。 */
+const bones = []
+for (const [official, runtime] of kept) {
+  const def = officialBones[official]
+  bones.push({
+    name: runtime,
+    official,
+    parent: runtimeParent(official),
+    head: officialJoints[def.head],
+    tail: officialJoints[def.tail],
+  })
+}
+// 合成叶子骨：官方骨尾端的参考点（头长、手长、足球心）。它们没有权重，只给运行时
+// 提供「骨轴指向哪」的参考（rig.ts 的 boneAxis / 踝的 twist 轴）。
+const SYNTHETIC = [
+  { name: 'mixamorigHeadTop', parent: 'mixamorigHead', joint: 'head____tail' },
+  { name: 'mixamorigLeftHandEnd', parent: 'mixamorigLeftHand', joint: 'wrist.L____tail' },
+  { name: 'mixamorigRightHandEnd', parent: 'mixamorigRightHand', joint: 'wrist.R____tail' },
+  { name: 'mixamorigLeftToeBase', parent: 'mixamorigLeftFoot', joint: 'foot.L____tail' },
+  { name: 'mixamorigRightToeBase', parent: 'mixamorigRightFoot', joint: 'foot.R____tail' },
 ]
+for (const s of SYNTHETIC) {
+  const ids = officialJoints[s.joint]
+  if (ids === undefined) throw new Error(`官方骨架没有关节 ${s.joint}`)
+  bones.push({ name: s.name, official: null, parent: s.parent, head: ids, tail: ids })
+}
 
-// 地面：脚底最低点抬到 y = 0；整体缩放到米
+// 父先于子的确定性顺序（运行时按名字查，顺序只影响 GLB 的 joints 数组）。
+{
+  const children = new Map()
+  for (const b of bones) {
+    const list = children.get(b.parent) ?? []
+    list.push(b)
+    children.set(b.parent, list)
+  }
+  const ordered = []
+  const visit = (parent) => {
+    for (const b of children.get(parent) ?? []) {
+      ordered.push(b)
+      visit(b.name)
+    }
+  }
+  visit(null)
+  if (ordered.length !== bones.length) throw new Error('骨层级不成树（有环或孤儿）')
+  bones.length = 0
+  bones.push(...ordered)
+}
+const boneIndex = new Map(bones.map((b, i) => [b.name, i]))
+for (const b of bones) {
+  if (b.parent !== null && !boneIndex.has(b.parent)) throw new Error(`骨 ${b.name} 的父骨 ${b.parent} 不在子集里`)
+}
+
+// ── 4) 顶点变换 ───────────────────────────────────────────────────────────
+// MakeHuman 单位 = 分米；角色左 = +x，面朝 +z。地面偏移沿用「全部顶点的最低点」
+// （= joint-ground 辅助立方体的底面），与旧资产逐位一致 ⇒ 骨位与 basePositionDm
+// 不变，morph / 测量管线零影响。真正脚底的高度由运行时按**身体顶点**量（见
+// targets.ts 的 soleY），辅助顶点不进探针。
+const DM = 0.1
 const footBottom = Math.min(...verts.map((v) => v[1]))
 const SCALE = DM
 const OFFSET_Y = -footBottom * SCALE
-/** 骨的世界坐标（米）：y 平移到地面之上，x/z 原样（角色左 = +x） */
-const boneWorld = new Map()
-for (const b of BONES) {
-  const p = b.at
-  boneWorld.set(b.name, [p[0] * SCALE, p[1] * SCALE + OFFSET_Y, p[2] * SCALE])
-}
-const bodyHeight = Math.max(boneWorld.get('mixamorigHeadTop')[1], 0)
-
-// 顶点也做同样的变换
 const positions = verts.map((v) => [v[0] * SCALE, v[1] * SCALE + OFFSET_Y, v[2] * SCALE])
-console.log(`[build] 身高 ${bodyHeight.toFixed(3)} m（${BONES.length} 根骨）`)
 
-// ── 4) 蒙皮权重：顶点→骨段距离 ─────────────────────────────────────────────
-// 骨段 = 骨关节点 → 子骨关节点；叶子骨退化成一个点。
-const childOf = new Map()
-for (const b of BONES) if (b.parent !== null) childOf.set(b.parent, b.name)
-const segOf = new Map()
-for (const b of BONES) {
-  const a = boneWorld.get(b.name)
-  const c = childOf.has(b.name) ? boneWorld.get(childOf.get(b.name)) : a
-  segOf.set(b.name, [a, c])
-}
-/** 左右侧归属：用于避免左臂影响右半身。side: 'L' | 'R' | 'C' */
-const sideOf = (name) => {
-  if (name.includes('Left')) return 'L'
-  if (name.includes('Right')) return 'R'
-  return 'C'
-}
-/** 骨轴向（子骨方向）：用于构造「沿骨轴」的距离度量 */
-const axisOf = new Map()
-for (const b of BONES) {
-  const a = boneWorld.get(b.name)
-  const c = childOf.has(b.name) ? boneWorld.get(childOf.get(b.name)) : a
-  const d = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
-  const len = Math.hypot(d[0], d[1], d[2]) || 1
-  axisOf.set(b.name, [d[0] / len, d[1] / len, d[2] / len])
+/** 顶点组的均值（米）。关节中心就是这么定义的（官方 shared/skeleton.py 同策略）。 */
+const groupCenter = (ids) => {
+  const c = [0, 0, 0]
+  for (const i of ids) {
+    const p = positions[i]
+    if (p === undefined) throw new Error(`关节顶点组越界：${i}`)
+    c[0] += p[0]; c[1] += p[1]; c[2] += p[2]
+  }
+  return c.map((v) => v / ids.length)
 }
 
-const pointSegDist = (p, a, b) => {
-  const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2]
-  const apx = p[0] - a[0], apy = p[1] - a[1], apz = p[2] - a[2]
-  const denom = abx * abx + aby * aby + abz * abz
-  let t = denom > 1e-12 ? (apx * abx + apy * aby + apz * abz) / denom : 0
-  t = Math.max(0, Math.min(1, t))
-  const dx = apx - abx * t, dy = apy - aby * t, dz = apz - abz * t
-  return Math.hypot(dx, dy, dz)
-}
-
-/** 顶点所在侧（用于排除异侧肢体影响）：以骨盆宽度的 1.6 倍为界 */
-const sideThreshold = Math.abs(boneWorld.get('mixamorigLeftUpLeg')[0]) * 1.6
-
+// ── 5) 蒙皮权重（官方 mhw）─────────────────────────────────────────────────
 const MAX_INFLUENCE = 4
-const rawWeights = new Float32Array(positions.length * MAX_INFLUENCE)
-const rawIndices = new Uint16Array(positions.length * MAX_INFLUENCE)
-const cand = []
+/** 被删骨的权重并入哪个官方骨（最近的保留祖先；root → spine05）。 */
+function mergeTargetOf(official) {
+  if (kept.has(official)) return official
+  if (official === 'root') return 'spine05'
+  let p = officialBones[official]?.parent ?? null
+  while (p !== null && p !== undefined) {
+    if (kept.has(p)) return p
+    p = officialBones[p]?.parent ?? null
+  }
+  throw new Error(`被删骨 ${official} 没有可并入的保留祖先`)
+}
+const perVertex = Array.from({ length: positions.length }, () => new Map())
+const dropped = new Set()
+for (const [official, rows] of Object.entries(officialWeights)) {
+  const target = mergeTargetOf(official)
+  if (!kept.has(official)) dropped.add(official)
+  const bi = boneIndex.get(kept.get(target))
+  for (const [vi, w] of rows) {
+    if (w <= 0) continue
+    const acc = perVertex[vi]
+    if (acc === undefined) throw new Error(`权重顶点越界：${official} → ${vi}`)
+    acc.set(bi, (acc.get(bi) ?? 0) + w)
+  }
+}
+console.log(`[build] 被删骨 ${dropped.size} 根的权重已并入最近的保留祖先（如 ${[...dropped].slice(0, 6).join(', ')} …）`)
 
+const skinIndices = new Uint16Array(positions.length * MAX_INFLUENCE)
+const skinWeights = new Float32Array(positions.length * MAX_INFLUENCE)
+let truncated = 0
+let unweighted = 0
 for (let vi = 0; vi < positions.length; vi++) {
-  const p = positions[vi]
-  const vSide = p[0] > sideThreshold ? 'L' : p[0] < -sideThreshold ? 'R' : 'C'
-  cand.length = 0
-  for (const b of BONES) {
-    const s = sideOf(b.name)
-    // 异侧肢体排除（躯干/头是中央骨，两侧都吃）
-    if (s !== 'C' && vSide !== 'C' && s !== vSide) continue
-    const [a, c] = segOf.get(b.name)
-    const d = pointSegDist(p, a, c)
-    cand.push([b.name, d])
-  }
-  cand.sort((x, y) => x[1] - y[1])
-  const take = cand.slice(0, MAX_INFLUENCE)
-  // 距离权重：1 / (d^3 + eps)，近骨主导；再归一化
-  let sum = 0
-  const w = take.map(([, d]) => {
-    const v = 1 / (Math.pow(d, 3) + 1e-6)
-    sum += v
-    return v
-  })
-  for (let k = 0; k < take.length; k++) {
-    rawIndices[vi * MAX_INFLUENCE + k] = BONES.findIndex((b) => b.name === take[k][0])
-    rawWeights[vi * MAX_INFLUENCE + k] = w[k] / sum
-  }
-}
-
-// ── 4b) 权重平滑（多轮邻域平均，压掉硬边）──────────────────────────────────
-// 邻接表：三角形共享边 → 面邻接
-const adj = new Map()
-const addAdj = (a, b) => {
-  if (!adj.has(a)) adj.set(a, [])
-  adj.get(a).push(b)
-}
-for (const [a, b, c] of faces) {
-  addAdj(a, b); addAdj(b, a); addAdj(a, c); addAdj(c, a); addAdj(b, c); addAdj(c, b)
-}
-const smoothed = new Float32Array(rawWeights.length)
-const tmpIndex = new Uint16Array(rawWeights.length)
-const SMOOTH_PASSES = 3
-const SMOOTH_NEIGHBOUR = 0.3
-let srcIndex = rawIndices
-let srcWeight = rawWeights
-for (let pass = 0; pass < SMOOTH_PASSES; pass++) {
-  const nextIndex = new Uint16Array(rawWeights.length)
-  const nextWeight = new Float32Array(rawWeights.length)
-  for (let vi = 0; vi < positions.length; vi++) {
-    const neighbours = adj.get(vi) ?? []
-    const acc = new Map()
-    const add = (idx, w) => {
-      if (w <= 1e-6) return
-      acc.set(idx, (acc.get(idx) ?? 0) + w)
-    }
-    for (let k = 0; k < MAX_INFLUENCE; k++) add(srcIndex[vi * MAX_INFLUENCE + k], srcWeight[vi * MAX_INFLUENCE + k])
-    for (const nb of neighbours) {
-      for (let k = 0; k < MAX_INFLUENCE; k++) add(srcIndex[nb * MAX_INFLUENCE + k], srcWeight[nb * MAX_INFLUENCE + k] * SMOOTH_NEIGHBOUR)
-    }
-    const sorted = [...acc.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_INFLUENCE)
-    let sum = 0
-    for (const [, w] of sorted) sum += w
-    for (let k = 0; k < MAX_INFLUENCE; k++) {
-      const e = sorted[k]
-      nextIndex[vi * MAX_INFLUENCE + k] = e === undefined ? 0 : e[0]
-      nextWeight[vi * MAX_INFLUENCE + k] = e === undefined ? 0 : e[1] / sum
-    }
-  }
-  srcIndex = nextIndex
-  srcWeight = nextWeight
-}
-tmpIndex.set(srcIndex)
-smoothed.set(srcWeight)
-
-// ── 4c) 解剖归属：关节处按「链向坐标」互补分配 + 祖先骨切断 ──────────────────
-// 纯距离权重在关节处给两骨各约 50% → 大角度屈曲时关节顶点被两套变换平均 →
-// 关节体积塌掉（LBS 的「糖果纸」效应），膝盖看起来被压扁。实测（硬切实验）：
-//   距离权重：坐姿膝环半径比 0.89、膝截面比 0.57（塌了一半）
-//   关节硬切：两项都是 1.000（完全不塌）→ 证实病因就在「关节处两骨权重相当」
-//
-// 正确做法不是硬切（会折出硬棱），而是**链向互补分配**：
-//   沿肢体轴取关节的有符号偏移 x（>0 = 子骨侧），子骨权重 = logistic(x/σ)，
-//   父骨权重 = 1 − 子骨权重（两者互补，关节面处各 50%，σ 控制过渡带宽）。
-// 再叠一层解剖修正：关节**前方**（髌骨/鹰嘴）应留在父骨、**后方**（腘窝/肘窝）
-// 交给子骨 → 把过渡带沿轴向平移 x_eff = x − 0.6·s（s = 前后偏移）。
-// 于是：膝前方是硬的（保髌骨凸起）、膝后方是软的（出皱褶），与真实膝盖一致。
-//
-// **祖先骨必须切断**（2026-11-18 实机定位的「爪形手」根因）：
-// 手指离腕关节 18cm，本该整根属于手骨链，但距离权重给了指尖 23% 的前臂骨权重 →
-// 手腕一转（坐姿腕屈 80°），前臂那 23% 把指尖往回拽 → 手指被撕成扇形尖刺
-// （实机截图的「爪子」）。规则：**关节子骨侧的顶点不得带任何祖先骨权重**，
-// 祖先权重按同一条 logistic 曲线平滑退场（不是硬切，关节面仍各 50%）。
-// 覆盖范围用**圆柱**（垂直骨轴的半径）而不是球：球会把腋窝/腿缝的邻部位顶点
-// 也算进来 → 邻部位被硬切出裂缝。
-const HINGES = [
-  { parent: 'mixamorigHips', child: 'mixamorigLeftUpLeg', distal: 'mixamorigLeftLeg', radius: 0.13, front: 0.6 },
-  { parent: 'mixamorigHips', child: 'mixamorigRightUpLeg', distal: 'mixamorigRightLeg', radius: 0.13, front: 0.6 },
-  { parent: 'mixamorigLeftUpLeg', child: 'mixamorigLeftLeg', distal: 'mixamorigLeftFoot', radius: 0.12, front: 0.6 },
-  { parent: 'mixamorigRightUpLeg', child: 'mixamorigRightLeg', distal: 'mixamorigRightFoot', radius: 0.12, front: 0.6 },
-  { parent: 'mixamorigLeftArm', child: 'mixamorigLeftForeArm', distal: 'mixamorigLeftHand', radius: 0.11, front: 0.6 },
-  { parent: 'mixamorigRightArm', child: 'mixamorigRightForeArm', distal: 'mixamorigRightHand', radius: 0.11, front: 0.6 },
-  // 腕：整条子骨链（手 + 手末端）都要与前臂断开。
-  // 圆柱半径按手的外廓给（手宽 9cm + 余量），比旧的球半径 0.17 更贴合。
-  { parent: 'mixamorigLeftForeArm', child: 'mixamorigLeftHand', distal: 'mixamorigLeftHandEnd', radius: 0.13, front: 0.4 },
-  { parent: 'mixamorigRightForeArm', child: 'mixamorigRightHand', distal: 'mixamorigRightHandEnd', radius: 0.13, front: 0.4 },
-  // 踝：整只脚（脚掌 + 脚趾）与小腿断开。
-  { parent: 'mixamorigLeftLeg', child: 'mixamorigLeftFoot', distal: 'mixamorigLeftToeBase', radius: 0.12, front: 0.4 },
-  { parent: 'mixamorigRightLeg', child: 'mixamorigRightFoot', distal: 'mixamorigRightToeBase', radius: 0.12, front: 0.4 },
-  // 肩（锁骨 → 上臂）：上臂与锁骨断开，否则抬臂时三角肌被锁骨拽住。
-  // 祖先骨（脊柱链）**不**切断：腋窝离上臂轴只有 5cm，硬切会把腋窝撕开。
-  { parent: 'mixamorigLeftShoulder', child: 'mixamorigLeftArm', distal: 'mixamorigLeftForeArm', radius: 0.10, front: 0.6, ancestors: false },
-  { parent: 'mixamorigRightShoulder', child: 'mixamorigRightArm', distal: 'mixamorigRightForeArm', radius: 0.10, front: 0.6, ancestors: false },
-]
-/** 过渡带宽 σ（米）：σ 越大过渡越宽（塌陷越多），越小越硬（棱越明显）。 */
-const SIGMA = 0.015
-/** 骨名 → BONES 下标 */
-const boneIndex = new Map(BONES.map((b, i) => [b.name, i]))
-/** 骨名 → 父骨名（祖先链用） */
-const parentBoneOf = new Map(BONES.map((b) => [b.name, b.parent]))
-for (const h of HINGES) {
-  const joint = boneWorld.get(h.child) // 子骨原点 = 关节中心
-  const distal = boneWorld.get(h.distal) // 远端骨 → 肢体轴方向
-  if (joint === undefined || distal === undefined) continue
-  const ax = distal[0] - joint[0], ay = distal[1] - joint[1], az = distal[2] - joint[2]
-  const al = Math.hypot(ax, ay, az) || 1
-  const u = [ax / al, ay / al, az / al]
-  // 屈曲轴 = 肢体轴 × 面向(+z) → 内/外侧；前向 = 屈曲轴 × 肢体轴（矢状面内）
-  const bend = [u[1], -u[0], 0]
-  const bl = Math.hypot(bend[0], bend[1], bend[2]) || 1
-  bend[0] /= bl; bend[1] /= bl; bend[2] /= bl
-  const front = [
-    bend[1] * u[2] - bend[2] * u[1],
-    bend[2] * u[0] - bend[0] * u[2],
-    bend[0] * u[1] - bend[1] * u[0],
-  ]
-  const pi = boneIndex.get(h.parent)
-  const ci = boneIndex.get(h.child)
-  if (pi === undefined || ci === undefined) continue
-  // 祖先骨（父骨的父骨…）：子骨侧顶点不得带它们，否则关节一转就把子骨拽回去
-  const ancestorIdx = []
-  if (h.ancestors !== false) {
-    let cur = parentBoneOf.get(h.parent)
-    while (cur !== null && cur !== undefined) {
-      const idx = boneIndex.get(cur)
-      if (idx !== undefined) ancestorIdx.push(idx)
-      cur = parentBoneOf.get(cur)
-    }
-  }
-  // 备选子骨：子骨不在权重槽里时用它自己的子骨（腕：Hand → HandEnd）
-  const fallback = parentBoneOf.get(h.distal) === h.child ? boneIndex.get(h.distal) : undefined
-  for (let vi = 0; vi < positions.length; vi++) {
+  const entries = [...perVertex[vi].entries()].sort((a, b) => b[1] - a[1])
+  if (entries.length === 0) {
+    // 兜底：没有任何权重的顶点挂到最近的骨（避免 NaN 蒙皮）。
+    unweighted++
     const p = positions[vi]
-    const dx = p[0] - joint[0], dy = p[1] - joint[1], dz = p[2] - joint[2]
-    const x = dx * u[0] + dy * u[1] + dz * u[2] // 链向偏移：>0 = 子骨侧
-    const rPerp2 = dx * dx + dy * dy + dz * dz - x * x
-    if (rPerp2 > h.radius * h.radius) continue // 圆柱：垂直骨轴太远 → 不是这条链的
-    if (x < -0.25) continue // 关节后方的顶点不参与
-    const s = dx * front[0] + dy * front[1] + dz * front[2] // 前后偏移：>0 = 前
-    const xEff = x - h.front * s
-    const wc = 1 / (1 + Math.exp(-xEff / SIGMA)) // 子骨权重
-    // 在该顶点的 4 个权重槽里找父/子骨
-    let wp = -1, wci = -1
-    for (let k = 0; k < MAX_INFLUENCE; k++) {
-      const bi = tmpIndex[vi * MAX_INFLUENCE + k]
-      if (bi === pi) wp = k
-      if (bi === ci) wci = k
+    let best = 0
+    let bd = Infinity
+    for (let bi = 0; bi < bones.length; bi++) {
+      const q = groupCenter(bones[bi].head)
+      const d = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])
+      if (d < bd) { bd = d; best = bi }
     }
-    if (wp < 0) continue
-    if (wci < 0 && fallback !== undefined) {
-      for (let k = 0; k < MAX_INFLUENCE; k++) {
-        if (tmpIndex[vi * MAX_INFLUENCE + k] === fallback) { wci = k; break }
-      }
-    }
-    // 祖先权重（要按同一条曲线退场）
-    const ancestorSlots = []
-    let wAncestor = 0
-    for (let k = 0; k < MAX_INFLUENCE; k++) {
-      const bi = tmpIndex[vi * MAX_INFLUENCE + k]
-      if (ancestorIdx.includes(bi)) { ancestorSlots.push(k); wAncestor += smoothed[vi * MAX_INFLUENCE + k] }
-    }
-    const wParent = smoothed[vi * MAX_INFLUENCE + wp]
-    if (wci < 0) {
-      // 子骨不在槽里：父骨保留全部权重，祖先按曲线退场（权重损失交给末尾归一化）
-      for (const k of ancestorSlots) smoothed[vi * MAX_INFLUENCE + k] *= 1 - wc
-      continue
-    }
-    const wChild = smoothed[vi * MAX_INFLUENCE + wci]
-    const pair = wParent + wChild
-    smoothed[vi * MAX_INFLUENCE + wp] = pair * (1 - wc)
-    smoothed[vi * MAX_INFLUENCE + wci] = pair * wc + wAncestor * wc
-    for (const k of ancestorSlots) smoothed[vi * MAX_INFLUENCE + k] *= 1 - wc
+    skinIndices[vi * MAX_INFLUENCE] = best
+    skinWeights[vi * MAX_INFLUENCE] = 1
+    continue
+  }
+  if (entries.length > MAX_INFLUENCE) truncated++
+  const take = entries.slice(0, MAX_INFLUENCE)
+  let sum = 0
+  for (const [, w] of take) sum += w
+  for (let k = 0; k < take.length; k++) {
+    skinIndices[vi * MAX_INFLUENCE + k] = take[k][0]
+    skinWeights[vi * MAX_INFLUENCE + k] = take[k][1] / sum
   }
 }
+console.log(`[build] 权重：超 4 影响的顶点 ${truncated} 个（截断到前 4 并归一化），无权重顶点 ${unweighted} 个`)
 
-// ── 4d) 手指收拢（轻量版：把基础网格张开的四指收成自然的手）──────────────────
-// 基础网格（hm08）的四指本来是张开的（指间夹角 25–35°、指尖横距 7cm），侧视像耙子，
-// 摆臂姿势里尤其扎眼（用户实机截图的「爪子」）。
+// ── 5b) 四指收拢（把基础网格张开的四指收成自然的手）────────────────────────
+// 基础网格（hm08）的四指本来是张开的（指间夹角 25–35°、指尖横距 7cm），侧视像耙子。
 // 本段把四指的**指尖位置**改排到「等间距 1.9cm」的目标，指长与指宽不变：
 //   ① 远端 7cm 的连通分量聚成 4 指 + 1 拇指（指尖是彼此断开的连通块）；
 //   ② 四指沿「横过手掌」方向各自平移（差量按沿指轴衰减：掌缘 0 → 指尖全量）；
@@ -370,15 +319,26 @@ for (const h of HINGES) {
 //   ② 硬归属 + 目标间距 1.45cm → 指根蹼部被压出褶皱/锯齿，视觉更脏；
 //   ③ 软归属 + 目标间距 1.9cm（现版）→ 指尖横距 7→5.7cm，蹼部只被压缩约 3mm，
 //      实机（三档平滑法线）复查无破面。
-// 若日后改成「整手重指」（重排手指骨架 + 重新蒙皮），把本段整段删掉即可。
+// 与指骨的关系：收拢后的「并拢」姿态就是指骨的静止位，Phase 2 的手型意图仍可在此
+// 基础上外展 / 卷曲（外展是绕掌面法向的小角度旋转，不受烘焙影响）✓。
 {
   const dominantBoneOf = (vi) => {
-    let bw = 0, bj = 0
+    let bw = 0
+    let bj = 0
     for (let k = 0; k < MAX_INFLUENCE; k++) {
-      const w = smoothed[vi * MAX_INFLUENCE + k]
-      if (w > bw) { bw = w; bj = tmpIndex[vi * MAX_INFLUENCE + k] }
+      const w = skinWeights[vi * MAX_INFLUENCE + k]
+      if (w > bw) { bw = w; bj = skinIndices[vi * MAX_INFLUENCE + k] }
     }
-    return BONES[bj]?.name ?? ''
+    return bones[bj]?.name ?? ''
+  }
+  // 邻接表：三角形共享边 → 面邻接
+  const adj = new Map()
+  const addAdj = (a, b) => {
+    if (!adj.has(a)) adj.set(a, [])
+    adj.get(a).push(b)
+  }
+  for (const [a, b, c] of faces) {
+    addAdj(a, b); addAdj(b, a); addAdj(a, c); addAdj(c, a); addAdj(b, c); addAdj(c, b)
   }
   const FINGER_PITCH = 0.019 // 指尖目标间距（米）
   const TIP_REGION = 0.07 // 指尖聚类用的远端长度（米）
@@ -386,13 +346,11 @@ for (const h of HINGES) {
   const SIGMA_THETA = 0.18 // 指间软归属的高斯带宽（弧度）
   for (const side of ['Left', 'Right']) {
     const handName = `mixamorig${side}Hand`
-    const endName = `mixamorig${side}HandEnd`
-    const wrist = boneWorld.get(handName)
-    if (wrist === undefined) continue
+    // 手骨组：腕 + 掌骨 + 指骨（合成叶子 HandEnd 没有权重，不会出现在这里）。
+    const wrist = groupCenter(bones[boneIndex.get(handName)].head)
     const handVerts = []
     for (let vi = 0; vi < positions.length; vi++) {
-      const nm = dominantBoneOf(vi)
-      if (nm === handName || nm === endName) handVerts.push(vi)
+      if (dominantBoneOf(vi).startsWith(handName)) handVerts.push(vi)
     }
     if (handVerts.length < 100) continue
     const distOf = (vi) => {
@@ -486,7 +444,7 @@ for (const h of HINGES) {
     const fingerTheta = new Map()
     for (const i of fingerIdx) fingerTheta.set(i, thetaOf(cents[i]))
     const tipAlong = new Map()
-    for (const i of fingerIdx) tipAlong.set(i, Math.max(...clusters[i].map((vi) => {
+    for (const i of fingerIdx) fingerTheta.has(i) && tipAlong.set(i, Math.max(...clusters[i].map((vi) => {
       const p = positions[vi]
       return (p[0] - wrist[0]) * A[0] + (p[1] - wrist[1]) * A[1] + (p[2] - wrist[2]) * A[2]
     })))
@@ -525,19 +483,19 @@ for (const h of HINGES) {
   }
 }
 
-// ── 4e) 权重收尾：4 槽归一化（4c 重新分配后总和不再为 1）─────────────────────
-for (let vi = 0; vi < positions.length; vi++) {
-  let sum = 0
-  for (let k = 0; k < MAX_INFLUENCE; k++) sum += smoothed[vi * MAX_INFLUENCE + k]
-  if (sum <= 1e-9) {
-    // 兜底：权重全空的顶点挂到最近的骨（避免 NaN 蒙皮）
-    smoothed[vi * MAX_INFLUENCE] = 1
-    continue
-  }
-  for (let k = 0; k < MAX_INFLUENCE; k++) smoothed[vi * MAX_INFLUENCE + k] /= sum
+// ── 5c) 关节位置（收拢之后量：手指的关节立方体跟着指尖一起被收拢过）──────────
+const boneWorld = new Map()
+for (const b of bones) {
+  const head = groupCenter(b.head)
+  const tail = groupCenter(b.tail)
+  boneWorld.set(b.name, head)
+  b.tailWorld = tail
+  b.length = Math.hypot(tail[0] - head[0], tail[1] - head[1], tail[2] - head[2])
 }
+const bodyHeight = boneWorld.get('mixamorigHeadTop')[1]
+console.log(`[build] 身高 ${bodyHeight.toFixed(3)} m（${bones.length} 根骨：官方 ${kept.size} + 合成 ${SYNTHETIC.length}）`)
 
-// ── 5) 法线（面积加权）─────────────────────────────────────────────────────
+// ── 6) 法线（面积加权）─────────────────────────────────────────────────────
 const normals = new Float32Array(positions.length * 3)
 for (const [a, b, c] of faces) {
   const pa = positions[a], pb = positions[b], pc = positions[c]
@@ -553,7 +511,7 @@ for (let i = 0; i < positions.length; i++) {
   normals[i * 3] /= l; normals[i * 3 + 1] /= l; normals[i * 3 + 2] /= l
 }
 
-// ── 6) 写 GLB ──────────────────────────────────────────────────────────────
+// ── 7) 写 GLB ──────────────────────────────────────────────────────────────
 const doc = new Document()
 doc.createBuffer()
 const buffer = doc.getRoot().listBuffers()[0]
@@ -569,15 +527,15 @@ for (let i = 0; i < faces.length; i++) {
 
 const posAcc = doc.createAccessor('POSITION').setType('VEC3').setArray(posArr).setBuffer(buffer)
 const nrmAcc = doc.createAccessor('NORMAL').setType('VEC3').setArray(normals).setBuffer(buffer)
-const jntAcc = doc.createAccessor('JOINTS_0').setType('VEC4').setArray(tmpIndex).setBuffer(buffer)
-const wgtAcc = doc.createAccessor('WEIGHTS_0').setType('VEC4').setArray(smoothed).setBuffer(buffer)
+const jntAcc = doc.createAccessor('JOINTS_0').setType('VEC4').setArray(skinIndices).setBuffer(buffer)
+const wgtAcc = doc.createAccessor('WEIGHTS_0').setType('VEC4').setArray(skinWeights).setBuffer(buffer)
 const idxAcc = doc.createAccessor().setType('SCALAR').setArray(idxArr).setBuffer(buffer)
 
 // 逆绑定矩阵：骨的世界矩阵是纯平移 → 逆矩阵是纯平移取负
-const ibm = new Float32Array(BONES.length * 16)
+const ibm = new Float32Array(bones.length * 16)
 const nodeOf = new Map()
-for (let bi = 0; bi < BONES.length; bi++) {
-  const b = BONES[bi]
+for (let bi = 0; bi < bones.length; bi++) {
+  const b = bones[bi]
   const p = boneWorld.get(b.name)
   const m = new Float32Array(16)
   m[0] = 1; m[5] = 1; m[10] = 1; m[15] = 1
@@ -585,15 +543,19 @@ for (let bi = 0; bi < BONES.length; bi++) {
   ibm.set(m, bi * 16)
   const node = doc.createNode(b.name)
   const parent = b.parent === null ? null : nodeOf.get(b.parent)
-  const local = parent === null ? p : [
-    p[0] - boneWorld.get(b.parent)[0],
-    p[1] - boneWorld.get(b.parent)[1],
-    p[2] - boneWorld.get(b.parent)[2],
-  ]
+  const pp = b.parent === null ? null : boneWorld.get(b.parent)
+  const local = pp === null ? p : [p[0] - pp[0], p[1] - pp[1], p[2] - pp[2]]
   node.setTranslation(local)
+  // 关节顶点组：运行时按 morph 后的顶点位置重算关节中心（rig.rebindRig）。
+  node.setExtras({
+    official: b.official,
+    head: b.head,
+    tail: b.tail,
+    ...(b.official === null ? { synthetic: true } : {}),
+  })
   nodeOf.set(b.name, node)
 }
-for (const b of BONES) {
+for (const b of bones) {
   const parent = b.parent === null ? null : nodeOf.get(b.parent)
   if (parent !== null) parent.addChild(nodeOf.get(b.name))
 }
@@ -614,8 +576,12 @@ const prim = doc.createPrimitive()
 
 const mesh = doc.createMesh('MannequinBody').addPrimitive(prim)
 const meshNode = doc.createNode('Body').setMesh(mesh)
+// bodyVertexCount 之后的顶点是 helper / joint 立方体：无面、不渲染，但参与关节中心
+// 的重算。运行时据此把它们排除出探针 / 碰撞 / 落地集合（旧资产里 joint-ground 的
+// 4 个顶点被自算权重挂到双脚，把落地探针带偏 2.8cm）。
+meshNode.setExtras({ bodyVertexCount, sourceCommit: 'a8bc2d54ff0ac92e78ff71431b1023eda42bf482' })
 const skin = doc.createSkin('BodySkin').setInverseBindMatrices(ibmAcc)
-for (const b of BONES) skin.addJoint(nodeOf.get(b.name))
+for (const b of bones) skin.addJoint(nodeOf.get(b.name))
 skin.setSkeleton(nodeOf.get('mixamorigHips'))
 meshNode.setSkin(skin)
 
@@ -630,4 +596,10 @@ doc.getRoot().setDefaultScene(scene)
 const io = new NodeIO().setVertexLayout(VertexLayout.SEPARATE)
 const out = await io.writeBinary(doc)
 writeFileSync(outPath, out)
-console.log(`[build] ${outPath}（${(out.length / 1024 / 1024).toFixed(2)} MB，${positions.length} 顶点 / ${faces.length} 面）`)
+console.log(`[build] ${outPath}（${(out.length / 1024 / 1024).toFixed(2)} MB，${positions.length} 顶点 / ${faces.length} 面 / ${bones.length} 骨）`)
+
+// 骨表（构建日志；运行时读 GLB 节点 extras，不读这个文件）
+console.log('[build] 骨表（运行时名 ← 官方名，长度 cm）：')
+for (const b of bones) {
+  console.log(`  ${b.name.padEnd(30)} ← ${String(b.official ?? '(合成)').padEnd(16)} 父=${String(b.parent ?? '-').padEnd(28)} 长 ${(b.length * 100).toFixed(1).padStart(5)}  head ${b.head.length}v / tail ${b.tail.length}v`)
+}

@@ -19,6 +19,7 @@ import { defaultOutDir } from './out-dir.ts'
 import { ImageDesignRemote } from './remote.ts'
 import { createImageDesignHandlers, type ImageDesignDeps } from './remote-handlers.ts'
 import type { ImageModel, RunRecord } from './contract.ts'
+import { ASSET_ALLOWLIST } from './asset-allowlist.ts'
 
 export const name = 'dsh-image-design'
 export const inject = ['workspaceRegistry', 'tools']
@@ -129,12 +130,8 @@ export function apply(ctx: Context, rawConfig?: Partial<ImageDesignConfig> | nul
   // 包根目录：lib/index.js → 上两级到包根。import.meta.url 在 tsdown 打包后
   // 仍是本模块文件 URL，能稳定定位随包分发的 assets/（files 数组需含 assets）。
   const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
-  // 白名单：只允许精确素体需要的 3 个资产，杜绝路径穿越（照抄 readRefImage 纪律）
-  const ASSET_ALLOWLIST = new Map([
-    ['mannequin-body.glb', 'model/gltf-binary'],
-    ['mannequin-morphs.bin', 'application/octet-stream'],
-    ['mannequin-morphs.json', 'application/json'],
-  ])
+  // 白名单：只放行精确素体 + 动捕需要的资产，杜绝路径穿越（照抄 readRefImage 纪律）。
+  // 名单本身在 asset-allowlist.ts（与 package.json 的 files 对拍，见 tests/package-assets.spec.ts）。
   const deps: ImageDesignDeps = {
     resolveOutDir: () => (config.outDir !== '' ? config.outDir : defaultOutDir(workspaceRootOf(ctx))),
     mmxBin: config.mmxBin,

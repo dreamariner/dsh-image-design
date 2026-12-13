@@ -32,7 +32,8 @@ describe('精确素体三层叠加', () => {
         pts.push(Number(p[1]), Number(p[2]), Number(p[3]))
       }
     }
-    base = new Float32Array(pts.slice(0, 13380 * 3))
+    // 全量顶点（19158）：morph 索引含关节立方体，base 截断会让那部分位移静默写丢。
+    base = new Float32Array(pts)
 
     // 实机 viewer 的 base 来自 GLB（不是 OBJ）：GLB = (OBJ − footBottom) × 0.1，
     // 即 GLB×10 与 OBJ 差一个 Y 常量平移。围度用相邻顶点距离，对平移不敏感；
@@ -46,8 +47,9 @@ describe('精确素体三层叠加', () => {
     const acc = gltf.accessors[prim.attributes.POSITION]
     const view = gltf.bufferViews[acc.bufferView]
     const off = binOff + (view.byteOffset ?? 0) + (acc.byteOffset ?? 0)
-    glbBase = new Float32Array(13380 * 3)
-    for (let i = 0; i < 13380; i++) {
+    const vertexCount = manifest.vertexCount ?? pts.length / 3
+    glbBase = new Float32Array(vertexCount * 3)
+    for (let i = 0; i < vertexCount; i++) {
       const o = off + i * 12
       glbBase[i * 3] = glb.readFloatLE(o) * 10
       glbBase[i * 3 + 1] = glb.readFloatLE(o + 4) * 10

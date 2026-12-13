@@ -11,16 +11,19 @@
 
 import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
-import { loadRigFixture } from './helpers/rig-fixture.ts'
+import { fixtureMetrics, loadRigFixture } from './helpers/rig-fixture.ts'
 import { createSolverHostFixture } from './helpers/solver-host.ts'
 import { dominantBone, handThighContact, skinPositions } from './helpers/pose-contact.ts'
-import { chairBoxes, chairSeatHalf, computeBodyMetrics, poseTargets } from '../src/client/mannequin/targets.ts'
+import { chairBoxes, chairSeatHalf, poseTargets } from '../src/client/mannequin/targets.ts'
+import { footBones } from '../src/client/mannequin/body.ts'
 import { PoseSolver } from '../src/client/mannequin/solver.ts'
 import { boxDistance } from '../src/client/mannequin/external.ts'
 
 const fx = loadRigFixture()
 const { host } = createSolverHostFixture(fx)
-const metrics = computeBodyMetrics((n) => fx.bindWorld.get(n)?.clone() ?? new THREE.Vector3())
+const metrics = fixtureMetrics(fx)
+/** 求解器的地面高度与 metrics 同源（实测脚底）。 */
+const SOLVER_CFG = { groundY: metrics.groundY }
 
 /** 座面脚印过滤（与 chairSeatHalf 同宽深；z 前缘略收 2cm 容盒沿）。 */
 function inSeatFootprint(x: number, z: number): boolean {
@@ -31,12 +34,12 @@ function inSeatFootprint(x: number, z: number): boolean {
 /** 解普通坐姿（无盒），量座面落差（座面脚印内最低顶点相对坐姿髋骨）。 */
 function measureSeatDrop(): number {
   const sitHipsY = metrics.groundY + metrics.shinLen + metrics.ankleHeight
-  const solver = new PoseSolver(host)
+  const solver = new PoseSolver(host, SOLVER_CFG)
   solver.setTargets(poseTargets('sit', metrics)!)
   const { joints } = solver.settle()
   const posed = skinPositions(fx, joints)
   let min = Infinity
-  for (let i = 0; i < fx.position.count; i++) {
+  for (let i = 0; i < fx.bodyVertexCount; i++) {
     if (!inSeatFootprint(posed[i * 3], posed[i * 3 + 2])) continue
     min = Math.min(min, posed[i * 3 + 1])
   }
@@ -51,7 +54,7 @@ function seatDrop(): number {
 
 /** 解一次椅子坐姿（sit 意图 + 座面盒）。 */
 function solveChair(): { solver: PoseSolver; joints: ReturnType<PoseSolver['joints']>; settled: boolean } {
-  const solver = new PoseSolver(host)
+  const solver = new PoseSolver(host, SOLVER_CFG)
   solver.externalColliders = chairBoxes(metrics, seatDrop())
   solver.setTargets(poseTargets('sit', metrics)!)
   const result = solver.settle()
@@ -73,7 +76,7 @@ describe('椅子坐姿（外部 collider）', () => {
     const posed = skinPositions(fx, joints)
     const top = metrics.groundY + metrics.shinLen + metrics.ankleHeight + seatDrop()
     let min = Infinity
-    for (let i = 0; i < fx.position.count; i++) {
+    for (let i = 0; i < fx.bodyVertexCount; i++) {
       if (!inSeatFootprint(posed[i * 3], posed[i * 3 + 2])) continue
       min = Math.min(min, posed[i * 3 + 1])
     }
@@ -88,7 +91,7 @@ describe('椅子坐姿（外部 collider）', () => {
     const posed = skinPositions(fx, joints)
     let worst = 0
     let worstIdx = -1
-    for (let i = 0; i < fx.position.count; i++) {
+    for (let i = 0; i < fx.bodyVertexCount; i++) {
       const p = new THREE.Vector3(posed[i * 3], posed[i * 3 + 1], posed[i * 3 + 2])
       for (const box of solver.externalColliders) {
         const d = boxDistance(p, box)
@@ -106,8 +109,9 @@ describe('椅子坐姿（外部 collider）', () => {
     const { joints } = solveChair()
     const posed = skinPositions(fx, joints)
     let minY = Infinity
-    for (let i = 0; i < fx.position.count; i++) {
-      if (!/Foot$|ToeBase$/.test(dominantBone(fx, i))) continue
+    const footSet = new Set([...footBones('Left'), ...footBones('Right')])
+    for (let i = 0; i < fx.bodyVertexCount; i++) {
+      if (!footSet.has(dominantBone(fx, i))) continue
       minY = Math.min(minY, posed[i * 3 + 1])
     }
     expect(minY - metrics.groundY, `脚底离地 ${((minY - metrics.groundY) * 1000).toFixed(1)}mm`)
@@ -128,7 +132,7 @@ describe('椅子坐姿（外部 collider）', () => {
   })
 
   it('支撑语义：意图把骨盆压进座面也要被托出来（拖拽不穿座）', () => {
-    const solver = new PoseSolver(host)
+    const solver = new PoseSolver(host, SOLVER_CFG)
     solver.externalColliders = chairBoxes(metrics, seatDrop())
     const targets = poseTargets('sit', metrics)!
     targets.root.y -= 0.15 // 意图：骨盆沉进座面 15cm
@@ -137,7 +141,7 @@ describe('椅子坐姿（外部 collider）', () => {
     const posed = skinPositions(fx, joints)
     const top = metrics.groundY + metrics.shinLen + metrics.ankleHeight + seatDrop()
     let min = Infinity
-    for (let i = 0; i < fx.position.count; i++) {
+    for (let i = 0; i < fx.bodyVertexCount; i++) {
       if (!inSeatFootprint(posed[i * 3], posed[i * 3 + 2])) continue
       min = Math.min(min, posed[i * 3 + 1])
     }

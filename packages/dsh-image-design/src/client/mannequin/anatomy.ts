@@ -68,6 +68,15 @@ const deg = (d: number): number => (d * Math.PI) / 180
  * 摆角 = 子骨偏离 bind 方向的角度。
  */
 export const ANATOMY_LIMITS: Record<string, JointAnatomy> = {
+  // ── 骨盆（issue 010 Phase 2 增量 3：6-DOF 的旋转部分）──
+  // 骨盆绕竖直轴的旋转（yaw）±45°、前后倾（pitch）±60°/30°、侧倾（roll）±20°。
+  // 求解器只自动给「侧倾」（两髋屈曲差 → 骨盆倾斜）与意图里声明的旋转。
+  pelvis: { swing: { posZ: 60, negZ: 30, posX: 20, negX: 20 }, twist: [-45, 45] },
+  // ── 锁骨 ──
+  // 锁骨的长轴是「胸骨 → 肩」方向，绕长轴的旋转不是真自由度；这里只做后盾（±40°）。
+  // 上抬（绕前后轴）与前伸（绕竖直轴）都是 swing，由肩肱节律自己夹，不在这里限。
+  clavicleL: { twist: [-40, 40] },
+  clavicleR: { twist: [-40, 40] },
   // ── 脊柱 ──
   // 前倾/后仰/侧弯各 ~40-50°，扭转 ±30°。前倾是常用姿势（坐姿前倾 17°）✓
   spine: { swing: { posZ: 45, negZ: 30, posX: 30, negX: 30 }, twist: [-30, 30] },

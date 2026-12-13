@@ -20,8 +20,13 @@
 // 渲染脱节的潜在 bug，2026-11-22 重构时修正）。
 
 import * as THREE from 'three'
-import { JOINT_BONES, type RigBinding } from './rig.ts'
-import { JOINT_NAMES, type JointName } from './body.ts'
+import { JOINT_BONES, type PoseExtras, type RigBinding } from './rig.ts'
+import type { BodyMass } from './mass.ts'
+import type { Capability } from './capability.ts'
+import {
+  BONE, JOINT_NAMES, footBones, foreArmBones, handBones, shinBones, thighBones, upperArmBones,
+  type JointName, type Side,
+} from './body.ts'
 import { makeHandFrame, type HandFrame } from './ik.ts'
 import { EllipsoidSegment, measureSegmentRadii, measureRadialProfile, type RadialProfile } from './contact.ts'
 import { BodyCloud, type CloudPartDef } from './sphere-cloud.ts'
@@ -48,8 +53,14 @@ export interface MannequinGeometry {
   bindBoneAt(name: string): THREE.Vector3
   /** 骨名 → 世界朝向（模型空间）；没有就返回 undefined（横截面基退化为世界竖直）。 */
   boneQuat(name: string): THREE.Quaternion | undefined
-  /** 顶点数。 */
+  /** 顶点数（含 helper / joint 立方体）。 */
   vertexCount: number
+  /**
+   * 参与渲染的顶点数：只有 [0, bodyVertexCount) 有面、会渲染。之后的 helper /
+   * joint 立方体留在顶点数组里只为重算关节中心，**不进**探针 / 碰撞云 / 落地集合
+   * （旧资产里 joint-ground 的 4 个顶点被自算权重挂到双脚，把落地探针带偏 2.8cm）。
+   */
+  bodyVertexCount: number
   /** 绑定姿态的顶点位置（模型空间，xyz 连续）。体型 morph 后由 rebind 换入。 */
   bindPositions: Float32Array
   /** 绑定姿态的顶点法线（xyz 连续）。 */
@@ -58,8 +69,25 @@ export interface MannequinGeometry {
   dominantBone(i: number): string
   /** 顶点的主导骨权重（退化混合顶点接近 0，真皮肤顶点通常 ≥ 0.5）。 */
   dominantWeight(i: number): number
+  /**
+   * 全身落地点候选顶点（issue 010 Phase 3c）：膝盖 / 臀 / 手 / 脚 —— 求解器每子步
+   * 蒙皮它们，量「全身最低点」做地面与外部盒的接触约束（不再只管四个末端）。
+   * 未知返回空数组（退化为只管末端）。
+   */
+  groundVerts?(): number[]
+  /**
+   * 一侧腿的**表面顶点**（大腿 + 小腿，不含足；腿间接触测量用）。
+   *
+   * 缺省口径：按主导骨取（`thighBones(side) ∪ shinBones(side)`），只取渲染顶点
+   *（`[0, bodyVertexCount)`）。宿主可以自己给（缺省口径不适合时）。
+   */
+  legProbes?(side: Side): number[]
+  /** 体型决定的质量属性（按形变后的网格量；未知返回 null）。 */
+  bodyMass?(): BodyMass | null
+  /** 体型决定的能力（力矩上限 / 活动度 / 平衡裕度；未知返回 null）。 */
+  capability?(): Capability | null
   /** 应用姿势（模型空间）并返回指定顶点的蒙皮后位置（xyz 连续）。 */
-  applyPose(joints: JointRotations, root: Vec3, verts: number[]): Float32Array
+  applyPose(joints: JointRotations, root: Vec3, verts: number[], extras?: PoseExtras): Float32Array
 }
 
 /** 体段规格：球云（拆上下两半）与锚点代理（整段）。 */
@@ -74,29 +102,73 @@ interface SegmentSpec {
 
 /** 球云体段：运行时碰撞的障碍物集合（躯干 4 段 + 双腿 3×2 + 头）。
 
-  与旧碰撞代理的差异：加了 **head**（此前头完全不在碰撞集合里，手臂可以穿头）。 */
+  与旧碰撞代理的差异：加了 **head**（此前头完全不在碰撞集合里，手臂可以穿头）。
+
+  骨集要含**扭转骨**：官方权重下大腿下段 / 小腿下段 / 上臂下段 / 前臂下段的顶点
+  主导骨是扭转骨（upperleg02 / lowerleg02 / upperarm02 / lowerarm02），漏掉它们
+  这些体段在碰撞云里会整段消失。 */
 const CLOUD_PARTS: CloudPartDef[] = [
-  { name: 'torsoLower', bones: ['mixamorigHips'], aBone: 'mixamorigHips', bBone: 'mixamorigSpine' },
-  { name: 'torsoMid', bones: ['mixamorigSpine', 'mixamorigSpine1'], aBone: 'mixamorigSpine', bBone: 'mixamorigSpine2' },
-  { name: 'torsoUpper', bones: ['mixamorigSpine2', 'mixamorigSpine3'], aBone: 'mixamorigSpine2', bBone: 'mixamorigSpine3' },
-  // 上胸带锁骨（胸大肌/三角肌根挂在 clavicle 上；漏了腋下/胸前的碰撞云薄一圈）
-  { name: 'torsoChest', bones: ['mixamorigSpine3', 'mixamorigNeck', 'mixamorigLeftShoulder', 'mixamorigRightShoulder'], aBone: 'mixamorigSpine3', bBone: 'mixamorigNeck' },
-  { name: 'leftThighUpper', bones: ['mixamorigLeftUpLeg'], aBone: 'mixamorigLeftUpLeg', bBone: 'mixamorigLeftLeg', tLo: 0, tHi: 0.5 },
-  { name: 'leftThighLower', bones: ['mixamorigLeftUpLeg'], aBone: 'mixamorigLeftUpLeg', bBone: 'mixamorigLeftLeg', tLo: 0.5, tHi: 1 },
-  { name: 'leftShin', bones: ['mixamorigLeftLeg'], aBone: 'mixamorigLeftLeg', bBone: 'mixamorigLeftFoot', tHi: 0.9 },
-  { name: 'rightThighUpper', bones: ['mixamorigRightUpLeg'], aBone: 'mixamorigRightUpLeg', bBone: 'mixamorigRightLeg', tLo: 0, tHi: 0.5 },
-  { name: 'rightThighLower', bones: ['mixamorigRightUpLeg'], aBone: 'mixamorigRightUpLeg', bBone: 'mixamorigRightLeg', tLo: 0.5, tHi: 1 },
-  { name: 'rightShin', bones: ['mixamorigRightLeg'], aBone: 'mixamorigRightLeg', bBone: 'mixamorigRightFoot', tHi: 0.9 },
-  { name: 'head', bones: ['mixamorigHead', 'mixamorigHeadTop'], aBone: 'mixamorigNeck', bBone: 'mixamorigHeadTop' },
+  // 躯干四段一律走**躯干模式**（按轴向带 + 躯干骨集收顶点，不按主导骨）：官方权重下
+  // 下腹 / 髋侧 / 腋下的顶点主导骨是 spine / pelvis.L/R / scapula.L/R，按主导骨收会整片漏掉
+  // （2026-11-22 实测下腹半径 52mm vs 真值 130mm；2026-12-08 实测 pelvis.L/R 的 60 个顶点
+  // 不属于任何段）。`bones` 只留作解剖说明。
+  //
+  // 骨盆 / 裆 / 下腹：hips 骨到裆部最低点有 ~13cm，轴必须向下延伸到那里（extendToLowest
+  // 量出来，不写死倍数）；否则骨盆整段不在碰撞云里（2026-12-08 实测：hips 主导的
+  // 104 个顶点里 73 个离云 > 20mm）。
+  { name: 'torsoLower', bones: [BONE.hips], aBone: BONE.hips, bBone: BONE.spine, torso: true, extendToLowest: true, flatCap: true },
+  // ⚠ 躯干中 / 上两段 `flatCap`（2026-12-09 实测）：端帽是球时，段的端点（spine / spine2 骨位）
+  // 会向外鼓出 `min(radiusU, radiusV)` ≈ 13cm 的球，把相邻段已经盖住的位置再判一遍「体内」——
+  // 实测 base:13 的手在 spine 骨下方 11mm、离轴 102mm，被 torsoMid 的球帽判成体内 30mm
+  //（真网格里手在大腿外 7.7mm）。相邻段在同一平面对接，平切后并集连续、不留缺口 ✓。
+  // 上胸段（spine3→neck）**保持球帽**：它顶端的球是颈根 / 下颌一带唯一的多余覆盖，实测把上胸也
+  // 平切之后，随机体型 case-4（手目标在脑后）的整条前臂穿进头 23.3 → 36.2mm —— 目标在脑后时
+  // 手臂必须绕头走，这层覆盖把目标推离头部，链才落得开。平切的账在下面两段已经收回来了
+  //（假阳性 22.6 → 14.0mm），上胸这一段留着。
+  { name: 'torsoMid', bones: [BONE.spine, BONE.spine1], aBone: BONE.spine, bBone: BONE.spine2, torso: true, flatCap: true },
+  { name: 'torsoUpper', bones: [BONE.spine2, BONE.spine3], aBone: BONE.spine2, bBone: BONE.spine3, torso: true, flatCap: true },
+  // 上胸带锁骨与肩胛（胸大肌/三角肌根挂在 clavicle / scapula 上；漏了腋下/胸前的碰撞云薄一圈）
+  {
+    name: 'torsoChest',
+    bones: [BONE.spine3, BONE.neck, BONE.clavicleL, BONE.clavicleR, BONE.scapulaL, BONE.scapulaR],
+    aBone: BONE.spine3, bBone: BONE.neck, torso: true,
+  },
+  // 大腿四段 `flatCap`（2026-12-09 实测）：髋端的球帽（半径 ~87mm）把「髋关节上方 4~34mm、
+  // 离轴 73mm」的手判成体内 14mm（base:20，真网格 0 穿深）。髋上由骨盆段盖、膝下由小腿段盖，
+  // 相邻段在同一平面对接，平切后并集连续 ✓。小腿保持球帽：踝端的球是脚背 / 脚跟唯一的覆盖。
+  { name: 'leftThighUpper', bones: thighBones('Left'), aBone: BONE.upLegL, bBone: BONE.legL, tLo: 0, tHi: 0.5, flatCap: true },
+  { name: 'leftThighLower', bones: thighBones('Left'), aBone: BONE.upLegL, bBone: BONE.legL, tLo: 0.5, tHi: 1, flatCap: true },
+  // 小腿近端（膝）平切：膝这一段由大腿下段盖住，小腿自己的球帽是**重复覆盖**，
+  // 而对侧腿的探针从膝旁几厘米处经过时会被球帽判成「陷进小腿 5cm」（2026-12-11 实测：
+  // 动捕 walk 帧 25 / 101 的腿间接触偏移直接顶到 15cm 封顶，脚被推离钉点 14cm）。
+  // 远端（踝）保留球帽：脚背 / 脚跟唯一的覆盖。
+  { name: 'leftShin', bones: shinBones('Left'), aBone: BONE.legL, bBone: BONE.footL, tHi: 0.9, flatCapLo: true },
+  { name: 'rightThighUpper', bones: thighBones('Right'), aBone: BONE.upLegR, bBone: BONE.legR, tLo: 0, tHi: 0.5, flatCap: true },
+  { name: 'rightThighLower', bones: thighBones('Right'), aBone: BONE.upLegR, bBone: BONE.legR, tLo: 0.5, tHi: 1, flatCap: true },
+  { name: 'rightShin', bones: shinBones('Right'), aBone: BONE.legR, bBone: BONE.footR, tHi: 0.9, flatCapLo: true },
+  // 头：单独一套口径（2026-12-09 实测；**不要再加密** —— 24 × 64 实测让随机体型 case-1 不落定，
+  // 格子里顶点太稀、剖面开始抖，求解器跟着抖）。
+  //  · 剖面加密 16 × 48：下颌角 / 下巴是锐利角点，16 桶（22.5°/桶）把腮角削掉 40mm；
+  //  · 'quantile'：桶里混着口腔 / 鼻道等内部结构，均值会把代理拉瘦 41mm（手在腮边被判
+  //    「离头还远」）；
+  //  · flatCap：头顶的球帽（半径 75mm）把「头顶上方 5mm」判成体内 60mm（实测 base:18 假阳性
+  //    52.3mm 的真凶），平切后头顶以上一律在体外。
+  {
+    name: 'head', bones: [BONE.head], aBone: BONE.neck, bBone: BONE.headTop,
+    bands: 16, buckets: 48, flatCap: true, dropInterior: 0.6,
+  },
 ]
 
 /** 语义锚点用的整段代理：「手搭在大腿中段」说的是整条腿。 */
 const ANCHOR_SEGMENTS: SegmentSpec[] = [
-  { name: 'leftThigh', aBone: 'mixamorigLeftUpLeg', bBone: 'mixamorigLeftLeg', verts: ['mixamorigLeftUpLeg'] },
-  { name: 'rightThigh', aBone: 'mixamorigRightUpLeg', bBone: 'mixamorigRightLeg', verts: ['mixamorigRightUpLeg'] },
-  { name: 'leftShin', aBone: 'mixamorigLeftLeg', bBone: 'mixamorigLeftFoot', verts: ['mixamorigLeftLeg'] },
-  { name: 'rightShin', aBone: 'mixamorigRightLeg', bBone: 'mixamorigRightFoot', verts: ['mixamorigRightLeg'] },
-  { name: 'torso', aBone: 'mixamorigHips', bBone: 'mixamorigSpine3', verts: ['mixamorigHips', 'mixamorigSpine', 'mixamorigSpine1', 'mixamorigSpine2', 'mixamorigSpine3'] },
+  { name: 'leftThigh', aBone: BONE.upLegL, bBone: BONE.legL, verts: thighBones('Left') },
+  { name: 'rightThigh', aBone: BONE.upLegR, bBone: BONE.legR, verts: thighBones('Right') },
+  { name: 'leftShin', aBone: BONE.legL, bBone: BONE.footL, verts: shinBones('Left') },
+  { name: 'rightShin', aBone: BONE.legR, bBone: BONE.footR, verts: shinBones('Right') },
+  {
+    name: 'torso', aBone: BONE.hips, bBone: BONE.spine3,
+    verts: [BONE.hips, BONE.spine, BONE.spine1, BONE.spine2, BONE.spine3, BONE.pelvisL, BONE.pelvisR],
+  },
 ]
 
 /** 半径剖面的分段数（沿解剖 t）。 */
@@ -110,8 +182,12 @@ interface DerivedMeasurements {
   anchorRadii: Map<string, { radiusU: number; radiusV: number }>
   anchorProfiles: Map<string, (t: number) => { radiusU: number; radiusV: number }>
   anchorRadial: Map<string, RadialProfile>
-  restHandFrame: (side: 'Left' | 'Right') => HandFrame
-  handMetrics: (side: 'Left' | 'Right') => { along: number; offset: number }
+  restHandFrame: (side: Side) => HandFrame
+  handMetrics: (side: Side) => { along: number; offset: number }
+  /** 手臂半径剖面（键 `${side}:upper` / `${side}:fore`；绑定姿态量一次）。 */
+  armRadial: Map<string, RadialProfile>
+  /** 全身落地点候选顶点（几何没自己给时的缺省口径，见 rebuild）。 */
+  groundVerts: number[]
 }
 
 /**
@@ -152,8 +228,15 @@ function leastSquaresQuadratic(xs: number[], ys: number[]): number[] | null {
 }
 
 /** 末端所属侧。 */
-export function effectorSide(id: EndEffectorId): 'Left' | 'Right' {
+export function effectorSide(id: EndEffectorId): Side {
   return id === 'handL' || id === 'footL' ? 'Left' : 'Right'
+}
+
+/** 末端的根骨（手 = 腕骨，足 = 足骨）：探针 / 手部静息系都以它为原点。 */
+function effectorRootBone(id: EndEffectorId): string {
+  const side = effectorSide(id)
+  if (id === 'handL' || id === 'handR') return side === 'Left' ? BONE.handL : BONE.handR
+  return side === 'Left' ? BONE.footL : BONE.footR
 }
 
 /** 宿主的完整公开面：SolverHost + rebind（体型 morph 后重测）。 */
@@ -175,10 +258,12 @@ export interface SolverHostFull extends SolverHost {
  * @param binding 骨架绑定（求解器写回姿势要用）
  */
 export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): SolverHostFull {
-  // 主导骨 → 顶点索引（权重不变，只建一次）
+  // 主导骨 → 顶点索引（权重不变，只建一次）。只收**渲染顶点**：helper / joint 立方体
+  // 没有面，混进探针 / 碰撞云会把结果带偏（旧资产的 joint-ground 就是这么把落地
+  // 探针拉低 2.8cm 的）。
   const vertsOfBone = new Map<string, number[]>()
   const dominantByVert: string[] = new Array(geom.vertexCount)
-  for (let i = 0; i < geom.vertexCount; i++) {
+  for (let i = 0; i < geom.bodyVertexCount; i++) {
     const n = geom.dominantBone(i)
     dominantByVert[i] = n
     const list = vertsOfBone.get(n)
@@ -187,6 +272,12 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
   }
 
   const bindBoneAt = (name: string): THREE.Vector3 => geom.bindBoneAt(name)
+  // 派生量（探针 / 体段半径 / 角向剖面）必须按**绑定姿态**量：它们与 bindPositions
+  // 配对使用，拿当前骨位 / 当前骨朝向去量，结果就依赖「建 host 时骨架恰好摆成什么
+  // 姿势」——实测 fuzz 用例之间互相污染（上一个用例的姿势被下一个用例的半径测量继承，
+  // 同一组目标换个顺序解出不同姿势）。骨朝向取绑定快照（bindRig 捕获的常量）。
+  const bindQuatOf = (name: string): THREE.Quaternion | undefined =>
+    binding.boneRestQuat.get(name) ?? geom.boneQuat(name)
 
   // ── 绑定姿态测量（rebind 重跑）────────────────────────────────────────
   const rebuild = (): DerivedMeasurements => {
@@ -198,8 +289,33 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       anchorRadii: new Map(),
       anchorProfiles: new Map(),
       anchorRadial: new Map(),
-      restHandFrame: null as unknown as (side: 'Left' | 'Right') => HandFrame,
-      handMetrics: null as unknown as (side: 'Left' | 'Right') => { along: number; offset: number },
+      restHandFrame: null as unknown as (side: Side) => HandFrame,
+      handMetrics: null as unknown as (side: Side) => { along: number; offset: number },
+      armRadial: new Map(),
+      groundVerts: [],
+    }
+
+    // ── 全身落地点候选（issue 010 Phase 3c）────────────────────────────────
+    // 求解器每子步蒙皮它们，量「全身最低点」做地面 / 外部盒的接触约束。
+    //   · 大腿 + 小腿的顶点**全要**（跪坐的膝、坐姿的臀下缘、趴着的小腿都在这一档），
+    //     按骨取而不是按绑定高度取 ⇒ 换体型（腿变长 / 变短）不会漏掉膝盖；
+    //   · 其余身体顶点每 4 个取 1 个（臀 / 手 / 躯干 / 头）；
+    //   · **足部顶点不进集合**：脚的目标被钉在地面上，顶根位救不了它 ——
+    //     实测 fuzz 一例的根位被一路顶到 +46cm（脚始终陷在地下 14mm，修正量只增不减
+    //     就棘轮了）。脚入地由「脚自己的地面钳制 + 探针反馈的累积抬升」负责 ✓。
+    {
+      const legBones = new Set([
+        ...thighBones('Left'), ...thighBones('Right'),
+        ...shinBones('Left'), ...shinBones('Right'),
+      ])
+      const feet = new Set([...footBones('Left'), ...footBones('Right')])
+      const out: number[] = []
+      for (let i = 0; i < geom.bodyVertexCount; i++) {
+        const bone = geom.dominantBone(i)
+        if (feet.has(bone)) continue
+        if (legBones.has(bone) || i % 4 === 0) out.push(i)
+      }
+      derived.groundVerts = out
     }
 
     // ── 末端碰撞探针 ─────────────────────────────────────────────────────
@@ -209,31 +325,32 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       if (cached !== undefined) return cached
       const isHand = id === 'handL' || id === 'handR'
       const side = effectorSide(id)
-      const bones = isHand
-        ? [`mixamorig${side}Hand`, `mixamorig${side}HandEnd`]
-        : [`mixamorig${side}Foot`, `mixamorig${side}ToeBase`]
+      // 手 = 腕 + 掌骨 + 指骨；足 = 足 + 趾骨（官方权重下的主导骨就在这些骨里）。
+      const bones = isHand ? handBones(side) : footBones(side)
       const verts: number[] = []
       for (const bn of bones) for (const vi of vertsOfBone.get(bn) ?? []) verts.push(vi)
-      // 主导权重过滤：模型导出会在原点附近留少量**退化混合顶点**（权重摊到 4 根
-      // 骨、每根 ~0.3，主导骨是「险胜」的假象），蒙皮位置也不可信（HM08 实测 6 个
-      // 原点顶点混进脚部探针：y=0.000 必然当选「脚底」，且相对踝的偏移 ≈19cm 落在
-      // 两脚中间 → 目标投影把左脚目标朝右腿推、右脚朝左腿推 → 双腿互相推成极限环，
-      // 跪坐永不落定，2026-11-19）。权重不过半的顶点不配当探针 ✓。
+      // 主导权重过滤：关节处的过渡顶点权重摊到几根骨、每根 0.3~0.45，主导骨是「险胜」
+      // 的假象，蒙皮位置也不可信。权重不过半的顶点不配当探针 ✓。
       const strong = verts.filter((vi) => geom.dominantWeight(vi) >= 0.5)
       const pool = strong.length > 0 ? strong : verts
-      const wrist = geom.boneAt(`mixamorig${side}${isHand ? 'Hand' : 'Foot'}`)
+      // 脚用**全部**足部顶点：接触与落地要的是蒙皮后的真实皮肤，官方权重下趾尖常是
+      // 软权重顶点（主导权重 0.3~0.45），被强权重池滤掉 ⇒ 求解器看不到真正的最低点
+      // （实测 a-pose 趾尖扎地 8.2mm、自动平脚与地面推挤都判不出来）✗。
+      // 手仍用强权重池：指尖探针太密会让指尖避让过敏感。
+      const src = isHand ? pool : verts
+      const wrist = bindBoneAt(effectorRootBone(id))
       const posOf = (vi: number) => new THREE.Vector3(
         bindPositions[vi * 3], bindPositions[vi * 3 + 1], bindPositions[vi * 3 + 2],
       )
-      if (pool.length === 0) {
+      if (src.length === 0) {
         derived.probeCache.set(id, [])
         return []
       }
-      const maxDist = Math.max(...pool.map((vi) => posOf(vi).distanceTo(wrist)))
+      const maxDist = Math.max(...src.map((vi) => posOf(vi).distanceTo(wrist)))
       // 掌心：离腕 45% 处、离轴最近的顶点
-      let palmIdx = pool[0]
+      let palmIdx = src[0]
       let palmBest = Infinity
-      for (const vi of pool) {
+      for (const vi of src) {
         const d = posOf(vi).distanceTo(wrist)
         if (Math.abs(d - maxDist * 0.45) > maxDist * 0.12) continue
         const score = Math.abs(d - maxDist * 0.45)
@@ -244,7 +361,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
         //   ⚠ 不能取脚背：脚背顶点落在小腿代理的半径里，会被判成「陷进小腿」
         //     → 接触求解把脚一次次甩出去 → 求解发散。
         let best = Infinity
-        for (const vi of pool) {
+        for (const vi of src) {
           const p = posOf(vi)
           const d = p.distanceTo(wrist)
           if (d < maxDist * 0.25 || d > maxDist * 0.6) continue
@@ -254,7 +371,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       // 指尖 / 脚尖：远端顶点按粗格去重
       const tips: number[] = []
       const seenCells = new Set<string>()
-      for (const vi of pool) {
+      for (const vi of src) {
         const p = posOf(vi)
         if (p.distanceTo(wrist) < maxDist * 0.82) continue
         const key = `${Math.round(p.x / 0.04)}:${Math.round(p.y / 0.04)}:${Math.round(p.z / 0.04)}`
@@ -267,7 +384,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
         // 脚跟：踝后方最低的顶点（脚跟离地也要算）
         let heelIdx = palmIdx
         let heelY = Infinity
-        for (const vi of pool) {
+        for (const vi of src) {
           const p = posOf(vi)
           if (p.z >= wrist.z) continue
           if (p.y < heelY) { heelY = p.y; heelIdx = vi }
@@ -276,7 +393,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
         // 脚尖：最靠前的顶点
         let toeIdx = palmIdx
         let toeZ = -Infinity
-        for (const vi of pool) {
+        for (const vi of src) {
           const p = posOf(vi)
           if (p.z > toeZ) { toeZ = p.z; toeIdx = vi }
         }
@@ -284,22 +401,35 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
         // 脚背中段（跪坐时脚背朝下贴地）
         let dorsumIdx = palmIdx
         let dorsumY = -Infinity
-        for (const vi of pool) {
+        for (const vi of src) {
           const p = posOf(vi)
           const d = p.distanceTo(wrist)
           if (d < maxDist * 0.15 || d > maxDist * 0.55) continue
           if (p.y > dorsumY) { dorsumY = p.y; dorsumIdx = vi }
         }
         out.push(dorsumIdx)
-        // 脚掌最低的几个顶点（地面接触按脚掌最低点算）
-        const lows = pool
-          .map((vi) => ({ vi, y: bindPositions[vi * 3 + 1] }))
-          .sort((a, b) => a.y - b.y)
-          .slice(0, 3)
+        // 脚底接触面：按 3cm 网格各取**绑定态最低**的顶点，覆盖整个脚掌轮廓
+        // （跟 / 掌 / 球 / 每个趾尖）。
+        //
+        // ⚠ 只取全局最低的几个会漏掉「脚一滚 / 一俯就沉下去的那一侧」：实测 a-pose
+        //   小趾尖扎地 8.2mm，而它既不在「最低 5 个」里（绑定态它不是最低）、
+        //   也不在「指尖」里（离踝不够远）⇒ 求解器看不到它扎地 ✗。
+        //   地面接触要的是**蒙皮后的真实最低皮肤**，与权重分布无关 ⇒ 取自全部足部顶点 ✓。
+        const cell = 0.03
+        const lowestPerCell = new Map<string, { vi: number; y: number }>()
+        for (const vi of src) {
+          const p = posOf(vi)
+          const key = `${Math.round(p.x / cell)}:${Math.round(p.z / cell)}`
+          const cur = lowestPerCell.get(key)
+          if (cur === undefined || p.y < cur.y) lowestPerCell.set(key, { vi, y: p.y })
+        }
+        const lows = [...lowestPerCell.values()].sort((a, b) => a.y - b.y).slice(0, 32)
         for (const l of lows) out.push(l.vi)
       }
-      derived.probeCache.set(id, out)
-      return out
+      // 网格最低点可能与掌 / 跟 / 趾探针重复 → 去重（重复探针只是白算一遍）
+      const unique = [...new Set(out)]
+      derived.probeCache.set(id, unique)
+      return unique
     }
 
     /**
@@ -314,9 +444,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       if (cached !== undefined) return cached
       const isHand = id === 'handL' || id === 'handR'
       const side = effectorSide(id)
-      const bones = isHand
-        ? [`mixamorig${side}Hand`, `mixamorig${side}HandEnd`]
-        : [`mixamorig${side}Foot`, `mixamorig${side}ToeBase`]
+      const bones = isHand ? handBones(side) : footBones(side)
       const verts: number[] = []
       for (const bn of bones) for (const vi of vertsOfBone.get(bn) ?? []) verts.push(vi)
       const strong = verts.filter((vi) => geom.dominantWeight(vi) >= 0.5)
@@ -335,6 +463,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       boneAt: (name) => geom.boneAt(name),
       boneQuat: (name) => geom.boneQuat(name),
       vertexCount: geom.vertexCount,
+      bodyVertexCount: geom.bodyVertexCount,
     })
 
     // ── 锚点代理（整段 + 半径剖面 + 角向剖面）─────────────────────────────
@@ -343,7 +472,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       const b = bindBoneAt(spec.bBone)
       const verts: number[] = []
       for (const bn of spec.verts) for (const vi of vertsOfBone.get(bn) ?? []) verts.push(vi)
-      return measureSegmentRadii(bindPositions, verts, a, b, tLo, tHi, 0.92, geom.boneQuat(spec.aBone))
+      return measureSegmentRadii(bindPositions, verts, a, b, tLo, tHi, 0.92, bindQuatOf(spec.aBone))
     }
     for (const spec of ANCHOR_SEGMENTS) {
       derived.anchorRadii.set(spec.name, radiiOf(spec, 0, 1))
@@ -375,7 +504,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       derived.anchorRadial.set(spec.name, measureRadialProfile(
         bindPositions, verts,
         bindBoneAt(spec.aBone), bindBoneAt(spec.bBone),
-        0, 1, geom.boneQuat(spec.aBone),
+        0, 1, bindQuatOf(spec.aBone),
         PROFILE_BANDS, 16, 1.0,
       ))
     }
@@ -392,10 +521,10 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
      * （指束中线沿薄轴的坐标 v 对手轴位置 a 做二次拟合，二次项 < 0 即指尖比指根
      * 更靠 −thin ⇒ 掌心朝 −thin ✓。二次项 = 卷曲量，与手指张开无关 ✓。
      */
-    const restHandFrame = (side: 'Left' | 'Right'): HandFrame => {
-      const wrist = bindBoneAt(`mixamorig${side}Hand`)
+    const restHandFrame = (side: Side): HandFrame => {
+      const wrist = bindBoneAt(side === 'Left' ? BONE.handL : BONE.handR)
       const handVerts: number[] = []
-      for (const bn of [`mixamorig${side}Hand`, `mixamorig${side}HandEnd`]) {
+      for (const bn of handBones(side)) {
         for (const vi of vertsOfBone.get(bn) ?? []) handVerts.push(vi)
       }
       const posOf = (vi: number) => new THREE.Vector3(
@@ -485,11 +614,11 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
      * 手掌区域取「沿手轴 20%~45%」的顶点（用投影而不是离腕距离：这个模型手指张开，
      * 最远顶点落在指尖，按距离取会把手掌算到手掌外 ✗）。
      */
-    const handMetrics = (side: 'Left' | 'Right'): { along: number; offset: number } => {
-      const wrist = bindBoneAt(`mixamorig${side}Hand`)
+    const handMetrics = (side: Side): { along: number; offset: number } => {
+      const wrist = bindBoneAt(side === 'Left' ? BONE.handL : BONE.handR)
       const frame = restHandFrame(side)
       const handVerts: number[] = []
-      for (const bn of [`mixamorig${side}Hand`, `mixamorig${side}HandEnd`]) {
+      for (const bn of handBones(side)) {
         for (const vi of vertsOfBone.get(bn) ?? []) handVerts.push(vi)
       }
       if (handVerts.length === 0) return { along: 0.09, offset: 0.025 }
@@ -513,6 +642,30 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
 
     derived.restHandFrame = restHandFrame
     derived.handMetrics = handMetrics
+
+    // ── 手臂半径剖面（issue 010 Phase 3b 余项②：链净空要减手臂自己的半径）──────
+    // 碰撞云里**没有手臂段**，`cloud.gap(手臂轴上的点)` 量的是「轴到身体面」，比手臂表面
+    // 乐观一个手臂粗细（3~5cm）：贴胸用例里链的顶点已在胸代理里 21.8mm，轴到面的距离
+    // 却 ≥ 2cm，接触解析器根本不触发。这里按绑定姿态量上臂 / 前臂的角向剖面（每桶取均值，
+    // 不收缩），用的时候取该轴向位置**各角度的最大值**（保守）✓。随 rebind 重测。
+    for (const side of ['Left', 'Right'] as const) {
+      const armBone = side === 'Left' ? BONE.armL : BONE.armR
+      const foreBone = side === 'Left' ? BONE.foreArmL : BONE.foreArmR
+      const handBone = side === 'Left' ? BONE.handL : BONE.handR
+      const collect = (bones: string[]): number[] => {
+        const out: number[] = []
+        for (const bn of bones) for (const vi of vertsOfBone.get(bn) ?? []) out.push(vi)
+        return out
+      }
+      derived.armRadial.set(`${side}:upper`, measureRadialProfile(
+        bindPositions, collect(upperArmBones(side)), bindBoneAt(armBone), bindBoneAt(foreBone),
+        0, 1, bindQuatOf(armBone), 8, 16, 1.0,
+      ))
+      derived.armRadial.set(`${side}:fore`, measureRadialProfile(
+        bindPositions, collect(foreArmBones(side)), bindBoneAt(foreBone), bindBoneAt(handBone),
+        0, 1, bindQuatOf(foreBone), 8, 16, 1.0,
+      ))
+    }
     // 探针/体积顶点在重建时**预热**（缓存按 bind 位置一次性算好）
     for (const id of ['handL', 'handR', 'footL', 'footR'] as const) {
       probes(id)
@@ -533,11 +686,30 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
     )
   }
 
+  // 腿表面顶点按侧缓存（rebind 时清空：体型 morph 会换主导骨归属）
+  let legProbeCache = new Map<Side, number[]>()
+  const legProbes = (side: Side): number[] => {
+    const cached = legProbeCache.get(side)
+    if (cached !== undefined) return cached
+    const bones = new Set<string>([...thighBones(side), ...shinBones(side)])
+    const out: number[] = []
+    for (let i = 0; i < geom.bodyVertexCount; i++) {
+      if (bones.has(geom.dominantBone(i))) out.push(i)
+    }
+    legProbeCache.set(side, out)
+    return out
+  }
+
   return {
     binding,
-    applyPose: (joints, root, verts) => geom.applyPose(joints, root, verts),
+    applyPose: (joints, root, verts, extras) => geom.applyPose(joints, root, verts, extras),
+    groundVerts: () => geom.groundVerts?.() ?? derived.groundVerts,
+    legProbes: (side) => geom.legProbes?.(side) ?? legProbes(side),
+    bodyMass: () => geom.bodyMass?.() ?? null,
+    capability: () => geom.capability?.() ?? null,
     boneAt: (name) => geom.boneAt(name),
     boneParentQuat: (name) => geom.boneParentQuat(name),
+    boneQuat: (name) => geom.boneQuat(name),
     effectorProbes: (id) => derived.probeCache.get(id) ?? [],
     effectorVolumeVerts: (id) => derived.volumeCache.get(id) ?? [],
     // 语义锚点保留解析代理（沿轴量表面）；运行时碰撞走球云 ✓
@@ -547,11 +719,27 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
     restHandFrame: (side) => derived.restHandFrame(side),
     restBoneQuat: (name) => binding.boneRestQuat?.get(name),
     handMetrics: (side) => derived.handMetrics(side),
+    /**
+     * 手臂在轴向位置 `tFrac` 处的半径（米）：该处角向剖面的**最大值**（保守）。
+     *
+     * 链净空 = 轴到身体面的距离 − 这个半径（issue 010 Phase 3b 余项②）。
+     */
+    armRadiusAt: (side: Side, seg: 'upper' | 'fore', tFrac: number): number => {
+      const prof = derived.armRadial.get(`${side}:${seg}`)
+      if (prof === undefined) return 0.04
+      let best = 0
+      for (let k = 0; k < 16; k++) {
+        const r = prof.at(tFrac, (k / 16) * Math.PI * 2)
+        if (r > best) best = r
+      }
+      return best > 0 ? best : 0.04
+    },
     rebind: (positions) => {
       // 同长度就地写入（geom.applyPose 的蒙皮基准同步换新）；否则整体替换
       if (positions.length === geom.bindPositions.length) geom.bindPositions.set(positions)
       else geom.bindPositions = positions.slice()
       derived = rebuild()
+      legProbeCache = new Map()
     },
   }
 }

@@ -2,8 +2,15 @@
 //
 // 为什么自定义格式而不是 glTF morph target：glTF morph 是密集数组（每顶点 3×f32），
 // 140 个会到 20MB+；.target 本质是稀疏（平均 2000–3500 非零顶点），用
-//   [u16 count, (u16 vertexIdx, f32 dx, f32 dy, f32 dz) × count]
-// 只有 ~3MB。量纲：base.obj 是分米制，target 位移同坐标系；测量环求和 ×10 得 cm。
+//   [u32 count, (u16 vertexIdx, f32 dx, f32 dy, f32 dz) × count]   （v1~v3）
+//   [u32 count, f32 scale, (u16 vertexIdx, i16 dx, i16 dy, i16 dz) × count]  （v4）
+// v4 起位移量化成 int16（每行 14 → 8 字节）：scale = 该 morph 的最大位移 / 32767，
+// 分辨率随 morph 自适应（最大位移 2dm 的 morph 也有 0.6μm 精度），测量求解不受影响。
+// 量纲：base.obj 是分米制，target 位移同坐标系；测量环求和 ×10 得 cm。
+//
+// 顶点范围：保留 OBJ 的**全部**顶点（19158 = 13380 body + helper / joint 立方体）。
+// 关节中心 = 关节立方体顶点组的均值，丢了它们的位移，体型一变关节枢轴就不动
+// （issue 010 根因 1，2026-12-07 修）。
 //
 // 产物：
 //   assets/mannequin-morphs.bin   全部 morph 位移拼接
@@ -21,7 +28,11 @@ const srcDir = process.argv[2] ?? join(here, '..', 'assets', 'morphs-src')
 const outBin = process.argv[3] ?? join(here, '..', 'assets', 'mannequin-morphs.bin')
 const outJson = process.argv[4] ?? join(here, '..', 'assets', 'mannequin-morphs.json')
 
-const MAX_BODY_VERTEX = 13380 // body 组 = 前 13380 顶点（003 已确认连续块）
+// body 组 = 前 13380 顶点（build-mannequin-body.mjs 实测的连续块）。之后的顶点是
+// helper / joint 立方体：不渲染、没有面，但**关节中心 = 这些顶点组的均值**，所以
+// 它们的 morph 位移必须保留（issue 010 根因 1：此前 idx ≥ 13380 的行被整行丢弃，
+// 体型一变关节枢轴不动）。BODY_VERTEX_COUNT 只用于「只在身体顶点里找镜像点」。
+const BODY_VERTEX_COUNT = 13380
 
 // ── 1) 收集所有 .target 文件 ───────────────────────────────────────────────
 function walk(dir) {
@@ -36,6 +47,22 @@ function walk(dir) {
 const files = walk(srcDir).sort()
 if (files.length === 0) throw new Error(`没有找到 .target：${srcDir}（先跑 fetch-makehuman-morphs.mjs）`)
 
+// ── 1b) OBJ 顶点（分米，OBJ 顶点序）────────────────────────────────────────
+// 先读：顶点总数是「target 行保留到哪」的唯一事实源（19158 = 13380 body + 关节立方体）。
+const objPath = join(srcDir, '..', 'makehuman-base.obj')
+const pts = [] // [x, y, z][]
+if (existsSync(objPath)) {
+  for (const line of readFileSync(objPath, 'utf8').split('\n')) {
+    if (!line.startsWith('v ')) continue
+    const p = line.trim().split(/\s+/)
+    pts.push([Number(p[1]), Number(p[2]), Number(p[3])])
+  }
+} else {
+  console.warn('[build-morphs] 缺 makehuman-base.obj：shoulder-breadth 与 baseCm 将跳过')
+}
+// 顶点总数：OBJ 缺席时退回 HM08 的已知值（否则无法判断 target 行是否越界）。
+const VERTEX_COUNT = pts.length > 0 ? pts.length : 19158
+
 // ── 2) 解析 .target，写紧凑二进制，记录 manifest ───────────────────────────
 const chunks = []
 const morphs = {}
@@ -46,40 +73,37 @@ for (const file of files) {
     if (line.startsWith('#') || line.trim() === '') continue
     const p = line.trim().split(/\s+/)
     const idx = Number(p[0])
-    if (!Number.isInteger(idx) || idx >= MAX_BODY_VERTEX) continue
+    // 保留**全部**顶点（含关节立方体）：关节中心靠它们跟随 morph。
+    if (!Number.isInteger(idx) || idx >= VERTEX_COUNT) continue
     rows.push([idx, Number(p[1]), Number(p[2]), Number(p[3])])
   }
-  // 布局：u32 count + (u16 idx + f32 dx/dy/dz) × count
-  const buf = Buffer.alloc(4 + rows.length * 14)
+  // 量化系数：按本 morph 的最大位移取，量化误差 ≤ 最大位移 / 65534（亚微米级）
+  let maxAbs = 0
+  for (const [, dx, dy, dz] of rows) {
+    maxAbs = Math.max(maxAbs, Math.abs(dx), Math.abs(dy), Math.abs(dz))
+  }
+  const scale = maxAbs > 0 ? maxAbs / 32767 : 1
+  const q = (v) => Math.max(-32767, Math.min(32767, Math.round(v / scale)))
+  // 布局：u32 count + f32 scale + (u16 idx + i16 dx/dy/dz) × count
+  const buf = Buffer.alloc(8 + rows.length * 8)
   buf.writeUInt32LE(rows.length, 0)
-  let off = 4
+  buf.writeFloatLE(scale, 4)
+  let off = 8
   for (const [idx, dx, dy, dz] of rows) {
     buf.writeUInt16LE(idx, off); off += 2
-    buf.writeFloatLE(dx, off); off += 4
-    buf.writeFloatLE(dy, off); off += 4
-    buf.writeFloatLE(dz, off); off += 4
+    buf.writeInt16LE(q(dx), off); off += 2
+    buf.writeInt16LE(q(dy), off); off += 2
+    buf.writeInt16LE(q(dz), off); off += 2
   }
   const name = relative(srcDir, file).replace(/\.target$/, '').replace(/^target\//, '')
-  morphs[name] = { offset: cursor, count: rows.length, bytes: buf.length }
+  morphs[name] = { offset: cursor, count: rows.length, bytes: buf.length, scale }
   chunks.push(buf)
   cursor += buf.length
 }
 const bin = Buffer.concat(chunks)
 writeFileSync(outBin, bin)
 
-// ── 3) OBJ 顶点 + 从 Python 源提取 Ruler 顶点环 ────────────────────────────
-const objPath = join(srcDir, '..', 'makehuman-base.obj')
-const pts = [] // [x, y, z][]（分米，OBJ 顶点序）
-if (existsSync(objPath)) {
-  for (const line of readFileSync(objPath, 'utf8').split('\n')) {
-    if (!line.startsWith('v ')) continue
-    const p = line.trim().split(/\s+/)
-    pts.push([Number(p[1]), Number(p[2]), Number(p[3])])
-  }
-} else {
-  console.warn('[build-morphs] 缺 makehuman-base.obj：shoulder-breadth 与 baseCm 将跳过')
-}
-
+// ── 3) 从 Python 源提取 Ruler 顶点环 ───────────────────────────────────────
 const pyPath = join(srcDir, 'measurement-ruler.py')
 const rings = {}
 if (existsSync(pyPath)) {
@@ -105,7 +129,7 @@ if (existsSync(pyPath)) {
   if (a !== undefined) {
     let mirror = -1
     let best = Infinity
-    for (let i = 0; i < MAX_BODY_VERTEX; i++) {
+    for (let i = 0; i < BODY_VERTEX_COUNT; i++) {
       const p = pts[i]
       if (p === undefined) continue
       const d = Math.hypot(p[0] + a[0], p[1] - a[1], p[2] - a[2])
@@ -162,16 +186,21 @@ for (const m of allMeasurements) {
   if (baseCm >= 0) m.baseCm = Number(baseCm.toFixed(2))
 }
 const manifest = {
-  version: 2,
+  version: 4,
+  /** v4：位移是 int16 量化值 × 该 morph 的 scale（f32，紧跟 u32 count）。 */
+  encoding: 'i16-scaled',
   sourceCommit: 'a8bc2d54ff0ac92e78ff71431b1023eda42bf482',
-  baseMesh: 'MakeHuman HM08 (CC0), body = 前 13380 顶点',
+  baseMesh: `MakeHuman HM08 (CC0), ${VERTEX_COUNT} 顶点（body = 前 ${BODY_VERTEX_COUNT}，其后是 helper / joint 立方体）`,
+  /** morph 顶点索引的合法上界（= OBJ 顶点数；关节立方体也在 morph 范围内）。 */
+  vertexCount: VERTEX_COUNT,
+  bodyVertexCount: BODY_VERTEX_COUNT,
   unit: 'base 与 target 位移均为分米制；围度测量求和后 ×10 得 cm',
-  byteOrder: 'little-endian; morph = u32 count + (u16 vertexIndex + f32 dx + f32 dy + f32 dz) × count',
+  byteOrder: 'little-endian; morph = u32 count + f32 scale + (u16 vertexIndex + i16 dx + i16 dy + i16 dz) × count',
   morphs,
   measurements: allMeasurements,
   rings,
 }
 writeFileSync(outJson, JSON.stringify(manifest, null, 2) + '\n', 'utf-8')
 
-console.log(`[build-morphs] ${files.length} morph → ${(bin.length / 1024 / 1024).toFixed(2)} MB bin`)
+console.log(`[build-morphs] ${files.length} morph → ${(bin.length / 1024 / 1024).toFixed(2)} MB bin（顶点范围 0..${VERTEX_COUNT - 1}，含关节立方体）`)
 console.log(`[build-morphs] ${measurements.length} 项测量, ${Object.keys(rings).length} 个顶点环 → ${outJson}`)

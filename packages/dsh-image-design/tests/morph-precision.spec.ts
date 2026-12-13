@@ -15,7 +15,7 @@ describe('精确素体 morph 精度守卫', () => {
   let bin: Buffer
   let manifest: MorphManifest
   let assets: MorphAssets
-  let base: Float32Array // 前 13380 顶点的 xyz（分米）
+  let base: Float32Array // 全量顶点的 xyz（分米；含关节立方体）
 
   beforeAll(() => {
     bin = readFileSync(join(ASSETS, 'mannequin-morphs.bin'))
@@ -33,7 +33,7 @@ describe('精确素体 morph 精度守卫', () => {
         pts.push(Number(p[1]), Number(p[2]), Number(p[3]))
       }
     }
-    base = new Float32Array(pts.slice(0, 13380 * 3))
+    base = new Float32Array(pts)
   })
 
   it('资产齐备：184 morph / 21 测量（含合成真肩宽）/ 21 环', () => {

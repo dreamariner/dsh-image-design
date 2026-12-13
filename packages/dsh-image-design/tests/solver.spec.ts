@@ -5,14 +5,17 @@
 
 import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
-import { loadRigFixture } from './helpers/rig-fixture.ts'
+import { fixtureMetrics, loadRigFixture } from './helpers/rig-fixture.ts'
 import { createSolverHostFixture } from './helpers/solver-host.ts'
 import { PoseSolver, type PoseTargets } from '../src/client/mannequin/solver.ts'
-import { computeBodyMetrics, poseTargets } from '../src/client/mannequin/targets.ts'
+import { poseTargets } from '../src/client/mannequin/targets.ts'
 import { JOINT_BONES } from '../src/client/mannequin/rig.ts'
 
 const fx = loadRigFixture()
 const { host } = createSolverHostFixture(fx)
+/** 绑定态身体尺寸（groundY = 实测脚底）；求解器的地面必须与它同源。 */
+const metrics = fixtureMetrics(fx)
+const SOLVER_CFG = { groundY: metrics.groundY }
 
 /** 绑定姿态（A-pose）的意图：骨盆高度 + 四肢末端落点。 */
 function bindTargets(): PoseTargets {
@@ -36,7 +39,7 @@ function bindTargets(): PoseTargets {
 }
 
 function solve(targets: PoseTargets, substeps = 240): { solver: PoseSolver; joints: ReturnType<PoseSolver['joints']> } {
-  const solver = new PoseSolver(host)
+  const solver = new PoseSolver(host, SOLVER_CFG)
   solver.setTargets(targets)
   solver.settle()
   return { solver, joints: solver.joints() }
@@ -74,14 +77,23 @@ describe('姿势求解器：IK 命中', () => {
 })
 
 describe('姿势求解器：物理约束', () => {
-  it('重力把手压向支撑面：目标悬空时手会下沉并落定', () => {
+  /**
+   * 手目标悬空：腕**落在目标上**并落定。
+   *
+   * ⚠ 这条用例原本叫「重力把手压向支撑面：目标悬空时手会下沉」，断言
+   * `wrist.y < 目标 y + 0.25` —— 目标本身就是「绑定位置 + 0.25」，所以这条断言恒真
+   * （腕落在目标上当然满足），而它想守的「弹簧 + 重力让手滞后下沉」在 2026-12-11
+   * 删除粒子层之后已经不存在了（IK 直接跟踪投影后的目标）。改成量**腕到目标的距离**：
+   * 没有滞后就应当命中（实测偏差 0.0mm）。
+   */
+  it('手目标悬空时腕落在目标上并落定（粒子层已删除：没有弹簧-重力滞后）', () => {
     const targets = bindTargets()
     const hp = targets.effectors.handL!.pos!
     targets.effectors.handL = { pos: { x: hp.x, y: hp.y + 0.25, z: hp.z } }
     const { solver } = solve(targets)
-    // 弹簧会把手拉回目标，但重力让它先下沉 → 落定位置低于目标（体现重量）
     const wrist = fx.byName.get('mixamorigLeftHand')!.getWorldPosition(new THREE.Vector3())
-    expect(wrist.y).toBeLessThan(targets.effectors.handL!.pos!.y + 0.25)
+    const goal = targets.effectors.handL!.pos!
+    expect(wrist.distanceTo(new THREE.Vector3(goal.x, goal.y, goal.z)), '腕没有落在目标上').toBeLessThan(0.02)
     expect(solver.settled()).toBe(true)
   })
 
@@ -91,7 +103,13 @@ describe('姿势求解器：物理约束', () => {
     targets.effectors.footL = { pos: { x: fp.x, y: -0.3, z: fp.z } }
     const { solver } = solve(targets)
     const ankle = fx.byName.get('mixamorigLeftFoot')!.getWorldPosition(new THREE.Vector3())
-    expect(ankle.y).toBeGreaterThan(-0.05)
+    // ⚠ 早先的断言是 `ankle.y > -0.05`：地面在 y = 0.028，这等于允许脚踝埋进地面
+    // 7.8cm 仍然通过（脚踝站姿离地 7.2cm）。改成「踝离地至少站姿踝高的八成」
+    // （实测离地 6.87cm / 站姿 7.2cm）。
+    expect(
+      ankle.y - metrics.groundY,
+      `脚踝离地 ${(ankle.y - metrics.groundY).toFixed(4)}m，低于站姿踝高的八成`,
+    ).toBeGreaterThan(metrics.ankleHeight * 0.8)
     expect(solver.settled()).toBe(true)
   })
 
@@ -114,8 +132,8 @@ describe('姿势求解器：物理约束', () => {
 describe('姿势求解器：语义锚点', () => {
   /** 坐姿目标（手搭大腿的语义锚点）：绑定姿态够不到大腿，得用坐姿。 */
   function sitTargets(): PoseTargets {
-    const m = computeBodyMetrics((n) => fx.byName.get(n)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3())
-    const t = poseTargets('sit', m)
+    // 必须用**绑定态**尺寸：读当前骨位会拿到前面用例留下的脏姿势（实测手离锚点 17cm）
+    const t = poseTargets('sit', metrics)
     if (t === null) throw new Error('缺少 sit 预设')
     return t
   }
@@ -193,7 +211,7 @@ describe('姿势求解器：确定性', () => {
 
   it('目标跳变朝新意图移动且不过冲（意图跳变不产生甩尾）', () => {
     const targets = bindTargets()
-    const solver = new PoseSolver(host)
+    const solver = new PoseSolver(host, SOLVER_CFG)
     solver.setTargets(targets)
     solver.settle()
     const before = fx.byName.get('mixamorigLeftHand')!.getWorldPosition(new THREE.Vector3())

@@ -109,7 +109,7 @@ const POSE_LIST: PoseDef[] = [
       ...zero(),
       // 手臂垂在体侧、微屈肘。实测手腕(21,96,0)：体侧 21cm、髋高 96、前后不偏。
       // 双腿零位（站立不需要额外髋角，加了反而破对称）。
-      shoulderL: armL(0, 0, 0), shoulderR: armR(0, 0, 0),
+      shoulderL: armL(0, -0.06, 0), shoulderR: armR(0, -0.06, 0),
       elbowL: { x: -0.06, y: 0, z: 0.04 }, elbowR: { x: -0.06, y: 0, z: -0.04 },
     },
   },

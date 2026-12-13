@@ -23,5 +23,8 @@ packages/dsh-image-design/assets/morphs-src/
 packages/*/README.md
 packages/*/LICENSE
 
+# 一次性量测脚本（2026-12-09 手部坐标系的探针，结论已落进代码与门禁，不入库）
+packages/dsh-image-design/tmp-probe/
+
 # 系统文件
 .DS_Store

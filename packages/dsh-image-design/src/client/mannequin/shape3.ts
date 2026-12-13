@@ -2,8 +2,8 @@
 //
 // 叠加顺序（测量最后，保证 cm 精度不被雕刻破坏）：
 //   1) base 顶点（分米制，绑定姿态）
-//   2) 性别基 morph（caucasian-female-young ↔ caucasian-male-young 插值）
-//      —— HM08 是中性网格，男女差异全部是位移；性别决定骨相/肩宽/骨盆/胸廓
+//   2) 宏观 morph（macrodetails 全族：种族 × 性别 × 年龄 × 肌肉 × 体重 × 比例）
+//      —— HM08 是中性网格，宏观差异全部是位移；这一层决定骨相/肩宽/骨盆/胸廓
 //   3) 乳房形态 morph（cup × firmness 二维档位 + 尖挺/间距/下垂/乳头）
 //      —— 与 4) 的 cm 围度解耦：围度只是尺寸，形状靠这一层
 //   4) 局部雕刻 morph（肌肉/脂肪/脸/手）+ 宏观 quick 参数
@@ -20,27 +20,55 @@
 //
 // 输出：形变后的 position（分米）+ 实测 cm 结果（回显给 UI 校验）。
 // 渲染时这些位移已体现在 geometry.position，GPU 无需 morphTargetInfluences
-// （我们把 morph 在 CPU 烘焙进 position——顶点数 13380，基准叠加 <10ms，
+// （我们把 morph 在 CPU 烘焙进 position——顶点数 19158（含关节立方体），基准叠加 <10ms，
 //  只在参数变化时重算，不是每帧）。
 
 import * as THREE from 'three'
 import type { MorphAssets, MorphData } from './morph.ts'
 import { applyMorphToBase, circumference, solveAllMeasurements, type MeasureResult } from './measure.ts'
 
-/** 性别基：MakeHuman macrodetails 里真正带位移的两个端点（universal-* 是空占位）。 */
+/**
+ * 性别基（历史名，保留给旧测试与旧档）：现在是 macrodetails 全族里的两个成员。
+ *
+ * macrodetails 全族（issue 010 Phase 1d）：
+ *   {race}-{gender}-{age}                       种族 × 性别 × 年龄的体形基（12 个）
+ *   universal-{gender}-{age}-{muscle}-{weight}  肌肉 × 体重（average-average 是零位移占位）
+ *   proportions/{gender}-{age}-averagemuscle-averageweight-{ideal|uncommon}proportions
+ * 混合按「各维度独立归一后相乘」自行实现（不拷贝上游 AGPL 源码）：种族 / 性别 / 年龄 /
+ * 肌肉 / 体重 / 比例每一维的权重和都是 1，所以任意组合下总权重不会放大形变。
+ */
 export const MORPH_GENDER_FEMALE = 'macrodetails/caucasian-female-young'
 export const MORPH_GENDER_MALE = 'macrodetails/caucasian-male-young'
 
-/** 宏观体型参数。 */
+const RACES = ['caucasian', 'asian', 'african'] as const
+const GENDER_KEYS = ['female', 'male'] as const
+const AGE_KEYS = ['young', 'old'] as const
+const MUSCLE_KEYS = ['minmuscle', 'averagemuscle', 'maxmuscle'] as const
+const WEIGHT_KEYS = ['minweight', 'averageweight', 'maxweight'] as const
+
+/** 种族混合（三项会被归一）。 */
+export interface RaceMix {
+  caucasian: number
+  asian: number
+  african: number
+}
+
+/** 宏观体型参数（macrodetails 全族）。 */
 export interface MacroParams {
-  /** 性别：0=男性 1=女性。在 caucasian-male-young / caucasian-female-young 之间插值。 */
+  /** 性别：0=男性 1=女性。 */
   gender: number
-  /** 年龄：0=年轻 1=老（head-age-incr）。 */
+  /** 年龄：0=青年 1=老年（young ↔ old；不做未成年体型）。 */
   age: number
-  /** 体脂：0=瘦 1=胖（多个 fat/weight morph 组合）。 */
-  fat: number
-  /** 肌肉：0=少 1=多（ pectoral + arms/legs muscle 组合）。 */
+  /** 种族混合（归一后使用）。 */
+  race: RaceMix
+  /** 肌肉：0=少 0.5=平均 1=多。 */
   muscle: number
+  /** 体重（体脂）：0=瘦 0.5=平均 1=胖。 */
+  weight: number
+  /** 比例：0=不常见 0.5=中性（不施加） 1=理想比例。 */
+  proportions: number
+  /** @deprecated 旧档字段：等价于 weight（004 时代的 ad-hoc 体脂 morph 已退役）。 */
+  fat?: number
 }
 
 /**
@@ -76,7 +104,46 @@ export interface PreciseBodyParams {
   height: number
 }
 
-export const DEFAULT_MACRO: MacroParams = { gender: 0.5, age: 0.35, fat: 0.5, muscle: 0.4 }
+export const DEFAULT_MACRO: MacroParams = {
+  gender: 0.5,
+  age: 0.2,
+  race: { caucasian: 1, asian: 0, african: 0 },
+  muscle: 0.5,
+  weight: 0.5,
+  proportions: 0.5,
+}
+
+const clamp01 = (v: number): number => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0))
+
+/**
+ * 宏观参数归一（兼旧档迁移）。
+ *
+ * 旧档只有 { gender, age, fat, muscle }：fat → weight，种族缺省高加索，比例缺省中性。
+ * 种族三项归一到和为 1（全 0 时退回高加索）。
+ */
+export function normalizeMacro(macro: Partial<MacroParams> | undefined): MacroParams {
+  const m = macro ?? {}
+  const r = m.race ?? { caucasian: 1, asian: 0, african: 0 }
+  const sum = clamp01(r.caucasian) + clamp01(r.asian) + clamp01(r.african)
+  const race: RaceMix = sum > 1e-6
+    ? { caucasian: clamp01(r.caucasian) / sum, asian: clamp01(r.asian) / sum, african: clamp01(r.african) / sum }
+    : { caucasian: 1, asian: 0, african: 0 }
+  return {
+    gender: clamp01(m.gender ?? DEFAULT_MACRO.gender),
+    age: clamp01(m.age ?? DEFAULT_MACRO.age),
+    race,
+    muscle: clamp01(m.muscle ?? DEFAULT_MACRO.muscle),
+    weight: clamp01(m.weight ?? m.fat ?? DEFAULT_MACRO.weight),
+    proportions: clamp01(m.proportions ?? DEFAULT_MACRO.proportions),
+  }
+}
+
+/** 0..1 → (min, avg, max) 三档权重（0.5 = 纯 avg）。 */
+function trio3(v: number): { min: number; avg: number; max: number } {
+  const c = clamp01(v)
+  if (c < 0.5) return { min: 1 - 2 * c, avg: 2 * c, max: 0 }
+  return { min: 0, avg: 2 - 2 * c, max: 2 * c - 1 }
+}
 export const DEFAULT_BREAST: BreastParams = { cup: 0, firmness: 0, point: 0, gap: 0, droop: 0, nipple: 0 }
 
 /**
@@ -89,25 +156,41 @@ export function trioWeights(v: number): { min: number; avg: number; max: number 
   return { min: 0, avg: 1 - c, max: c }
 }
 
-/** 宏观参数 → 具体 morph 权重贡献（morph 名 → 权重）。 */
-export function macroMorphWeights(macro: MacroParams): Record<string, number> {
+/**
+ * 宏观参数 → 具体 morph 权重贡献（morph 名 → 权重）。
+ *
+ * 每一维独立归一后相乘：种族 × 性别 × 年龄给体形基，性别 × 年龄 × 肌肉 × 体重给
+ * universal 增量，性别 × 年龄 × 比例给 proportions。任意组合下各族权重和都是 1。
+ */
+export function macroMorphWeights(macro: Partial<MacroParams> | undefined): Record<string, number> {
+  const m = normalizeMacro(macro)
   const w: Record<string, number> = {}
-  const add = (name: string, v: number): void => { w[name] = (w[name] ?? 0) + v }
-  // 性别基：两端线性插值（HM08 中性 → 女 / 男）
-  const g = Math.min(1, Math.max(0, macro.gender))
-  if (g > 1e-4) add(MORPH_GENDER_FEMALE, g)
-  if (1 - g > 1e-4) add(MORPH_GENDER_MALE, 1 - g)
-  // 年龄：head-age-incr（脸老态）+ neck-double-incr
-  add('head/head-age-incr', macro.age)
-  add('neck/neck-double-incr', macro.age * 0.5)
-  // 体脂：腹部/胸部/上臂/大腿 fat 类 incr（用 tone-decr 近似反向）
-  add('stomach/stomach-tone-decr', macro.fat)
-  add('armslegs/l-lowerarm-fat-incr', macro.fat * 0.6)
-  // 肌肉：胸大肌 + 四肢肌肉 incr
-  add('torso/torso-muscle-pectoral-incr', macro.muscle)
-  add('armslegs/l-upperarm-muscle-incr', macro.muscle * 0.7)
-  add('armslegs/l-upperleg-muscle-incr', macro.muscle * 0.7)
-  add('torso/torso-vshape-incr', macro.muscle * 0.5)
+  const add = (name: string, v: number): void => { if (v > 1e-4) w[name] = (w[name] ?? 0) + v }
+  const G: Record<(typeof GENDER_KEYS)[number], number> = { female: m.gender, male: 1 - m.gender }
+  const A: Record<(typeof AGE_KEYS)[number], number> = { young: 1 - m.age, old: m.age }
+  const mu = trio3(m.muscle)
+  const we = trio3(m.weight)
+  const MU: Record<(typeof MUSCLE_KEYS)[number], number> = { minmuscle: mu.min, averagemuscle: mu.avg, maxmuscle: mu.max }
+  const WE: Record<(typeof WEIGHT_KEYS)[number], number> = { minweight: we.min, averageweight: we.avg, maxweight: we.max }
+  const ideal = Math.max(0, m.proportions * 2 - 1)
+  const uncommon = Math.max(0, 1 - m.proportions * 2)
+
+  // 1) 种族 × 性别 × 年龄的体形基
+  for (const r of RACES) for (const g of GENDER_KEYS) for (const a of AGE_KEYS) {
+    add(`macrodetails/${r}-${g}-${a}`, m.race[r] * G[g] * A[a])
+  }
+  // 2) 肌肉 × 体重（universal，与种族无关；average-average 是零位移占位，跳过）
+  for (const g of GENDER_KEYS) for (const a of AGE_KEYS) {
+    for (const mk of MUSCLE_KEYS) for (const wk of WEIGHT_KEYS) {
+      if (mk === 'averagemuscle' && wk === 'averageweight') continue
+      add(`macrodetails/universal-${g}-${a}-${mk}-${wk}`, G[g] * A[a] * MU[mk] * WE[wk])
+    }
+  }
+  // 3) 比例（只有平均体格那一档；0.5 = 中性，不施加）
+  for (const g of GENDER_KEYS) for (const a of AGE_KEYS) {
+    add(`macrodetails/proportions/${g}-${a}-averagemuscle-averageweight-idealproportions`, G[g] * A[a] * ideal)
+    add(`macrodetails/proportions/${g}-${a}-averagemuscle-averageweight-uncommonproportions`, G[g] * A[a] * uncommon)
+  }
   return w
 }
 
@@ -187,8 +270,9 @@ export function applyPreciseShape(
 
   // 1) 权重合并：性别基 + 乳房形态（≥0，clamp [0,1]）+ 雕刻（−1..1，clamp [-1,1]；
   //    负权重 = incr target 反向形变，clamp 到 [0,1] 曾把负半轴整个打没，2026-11-17 审计）
-  const weights: Record<string, number> = { ...macroMorphWeights(params.macro) }
-  const breastWeights = breastMorphWeights(params.breast ?? DEFAULT_BREAST, params.macro.gender)
+  const macro = normalizeMacro(params.macro)
+  const weights: Record<string, number> = { ...macroMorphWeights(macro) }
+  const breastWeights = breastMorphWeights(params.breast ?? DEFAULT_BREAST, macro.gender)
   for (const [name, v] of Object.entries(breastWeights)) {
     weights[name] = Math.min(1, Math.max(0, (weights[name] ?? 0) + v))
   }

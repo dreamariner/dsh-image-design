@@ -13,6 +13,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { GenerationDeps } from './generate.ts'
+import { REF_SCHEMA_VERSION } from './contract.ts'
 import type { BodyParamsSnapshot, CameraSnapshot, RefShotInput, RefShotRecord, RefSummary } from './contract.ts'
 
 // wire 契约类型单源在 contract.ts（typert 生成器要求从公开类型子路径导出）；
@@ -64,6 +65,8 @@ export async function saveRefShot(deps: GenerationDeps, input: RefShotInput): Pr
   await writeFile(join(dir, file), decoded.bytes)
 
   const record: RefShotRecord = {
+    // 版本由宿主写（客户端不必知道当前版本；旧档读回来时按 v1 处理并迁移）
+    schemaVersion: REF_SCHEMA_VERSION,
     id: refId,
     createdAt: new Date().toISOString(),
     body: input.body,
@@ -74,6 +77,8 @@ export async function saveRefShot(deps: GenerationDeps, input: RefShotInput): Pr
     ...(input.precise !== undefined ? { precise: input.precise } : {}),
     ...(input.measured !== undefined ? { measured: input.measured } : {}),
     ...(input.targets !== undefined ? { targets: input.targets } : {}),
+    ...(input.clipId !== undefined ? { clipId: input.clipId } : {}),
+    ...(input.clipTime !== undefined ? { clipTime: input.clipTime } : {}),
     ...(input.note !== undefined && input.note !== '' ? { note: input.note } : {}),
   }
   await writeFile(join(dir, 'ref.json'), JSON.stringify(record, null, 2) + '\n', 'utf-8')

@@ -91,6 +91,18 @@ profile `package.json` 的 `dsh.profile.bundles`（DSH 只认这份名单，裸 
 - **开发期离线验姿势**：`scripts/preview-body.mjs` 在 Node 里读 GLB 做蒙皮 + 软件光栅出 PNG
   （`GRID=1` 出全部姿势拼图），并打印关节点世界坐标 —— 调姿势用数字对齐，不靠截图猜。
 
+### 动捕样本（CMU，意图片段的重定向源）
+
+Phase 5c 的动捕重定向（`src/client/mannequin/bvh.ts`）用 CMU Graphics Lab Motion Capture
+Database 的 BVH 转换版做门禁与演示数据，只收三条短样本（合计约 630 KB）：
+
+- `assets/mocap/02_01.bvh`（walk，344 帧）、`02_03.bvh`（run，174 帧）、
+  `141_16.bvh`（Wave Hello，300 帧），帧率 120Hz；
+- 由 `scripts/fetch-cmu-bvh.mjs` 从钉死 commit 的镜像拉取并核对 SHA-256，
+  见脚本头部的出处与字节数；
+- 致谢（CMU 动捕库条款要求的原句）：
+  **The data used in this project was obtained from mocap.cs.cmu.edu**
+
 ## 配置
 
 | 键 | 默认 | 说明 |

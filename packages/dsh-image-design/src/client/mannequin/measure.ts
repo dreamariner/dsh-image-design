@@ -45,7 +45,7 @@ export interface MeasurementDef {
 
 /**
  * 环上围度（cm）：相邻顶点距离求和 ×10。
- * @param coord 当前顶点坐标（前 13380 顶点，xyz 交错，分米制）
+ * @param coord 当前顶点坐标（OBJ 全量顶点，xyz 交错，分米制；测量环只落在 body 组）
  */
 export function circumference(ring: number[], coord: Float32Array): number {
   let sum = 0
@@ -166,9 +166,15 @@ export function solveAllMeasurements(
       // 先把该项上一轮的权重从 coord 撤掉，避免重复叠加。
       // 撤销必须用「同一个 morph × 负权重」，不能走 applyMeasureModifier(-prev)
       // ——后者会在 prev>0 时错误地改用 decr morph。
+      //
+      // ⚠ 权重必须是 −|prev|，不能是 −prev：正向叠加走 applyMeasureModifier，
+      //   它对 w<0 用的是 decr × |w|（见该函数），所以 prev<0 时 coord 里加进去的是
+      //   +|prev|·decr，撤销要减掉同样这么多，即 decr × −|prev|。早先写成 −prev，
+      //   prev<0 时得到 +|prev|，撤销变成了**再加一遍**，上一轮的效果翻倍而不是清零
+      //   （2026-12-10 审查实测：目标低于基线时返回的 weight 复现不了几何，差 10cm）。
       const prev = weights[def.name] ?? 0
       if (Math.abs(prev) > 1e-6) {
-        applyMorphToBase(coord, prev >= 0 ? incr : decr, -prev, coord)
+        applyMorphToBase(coord, prev >= 0 ? incr : decr, -Math.abs(prev), coord)
       }
       const { weight } = solveMeasurement(def, incr, decr, coord, goal)
       weights[def.name] = weight

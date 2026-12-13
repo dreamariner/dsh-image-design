@@ -14,7 +14,11 @@
 //   · 查询：找最近三角形 → 按落点特征取对应伪法线 → 符号 = sign((p − q)·n)
 //     旧审计的漏判正是「最近点落在边/顶点上，符号用面法线算翻了」。
 //
-// 另附**射线奇偶穿越计数**（完全不看面朝向）作为独立交叉验证：两者一致才算可信。
+// 另附**射线奇偶穿越计数**（完全不看面朝向）作为独立交叉验证。
+// ⚠ 2026-12-10：它目前**没有任何调用方**（`insideByParity` 只在
+//   tests/contact-raycast.spec.ts 里被当量具自检用），所以「两者一致才算可信」这条
+//   约定**当前并不成立**；带符号距离实际只有伪法线一套判据。要恢复交叉验证，得先在
+//   `signedDistance` 里接上，并处理开口面片（目标区域是开口的，射线从开口穿出会误判）。
 //
 // 空间索引用均匀网格：三角面按包围盒登记到所有覆盖格；查询点只需看自己所在格
 // （最近点若落在某三角面上，该三角形的包围盒必覆盖该点所在格）。
@@ -70,16 +74,27 @@ export class BodyPartCollider {
   private readonly surface: CollisionSurface
   /** 命中面是否属于本段（用来排除「射线从别的部位穿出去」的误判）。 */
   private readonly belongs: (faceIndex: number) => boolean
+  /**
+   * 只认落在本段轴向范围内的点（不夹到端点）。
+   *
+   * 为什么需要（2026-12-08）：躯干柱被拆成 躯干（hips→spine3）/ 上胸（spine3→neck）/
+   * 头（neck→headTop）三段共轴相接。默认口径会把轴向外 ±12cm 的点夹到端点再打射线 ——
+   * 端点不在该点的「正内侧」，射线斜着出去，量出来的穿深既可能偏大也可能穿过颈孔报 0。
+   * 拆段后每段只管自己轴向范围内的点，邻段接管 ✓。
+   */
+  private readonly strictRange: boolean
 
   constructor(
     name: string, a: THREE.Vector3, b: THREE.Vector3, surface: CollisionSurface,
     belongs?: (faceIndex: number) => boolean,
+    strictRange = false,
   ) {
     this.name = name
     this.a = a
     this.b = b
     this.surface = surface
     this.belongs = belongs ?? (() => true)
+    this.strictRange = strictRange
   }
 
   /**
@@ -97,8 +112,12 @@ export class BodyPartCollider {
     axis.divideScalar(len)
     const rel = new THREE.Vector3().subVectors(p, this.a)
     let t = rel.dot(axis)
-    if (t < -0.12 || t > len + 0.12) return null
-    t = Math.max(0, Math.min(len, t))
+    if (this.strictRange) {
+      if (t < 0 || t > len) return null
+    } else {
+      if (t < -0.12 || t > len + 0.12) return null
+      t = Math.max(0, Math.min(len, t))
+    }
     const anchor = this.a.clone().addScaledVector(axis, t)
     const dir = new THREE.Vector3().subVectors(p, anchor)
     const dist = dir.length()
@@ -191,6 +210,19 @@ export class EllipsoidSegment {
   private readonly profile?: (t: number) => { radiusU: number; radiusV: number }
   /** 角向剖面（截面不是圆的肢体：大腿内前伸到 16cm、外侧只有 6cm）✓。 */
   private readonly radial?: RadialProfile
+  /**
+   * 端帽形状：`sphere`（缺省，端点处半径 min(a,b) 的球）或 `flat`（平切端面）。
+   *
+   * 两端可以分开设（`flatCapLo` / `flatCapHi`）：小腿的**近端**（膝）由大腿下段盖住，
+   * 平切才不重复；**远端**（踝）保留球帽（脚背 / 脚跟唯一的覆盖）。
+   *
+   * 平切用于**骨盆段**：它的下端在裆部，球帽会向下再鼓出十几厘米（≈ 骨盆半宽），
+   * 把大腿上段与两腿之间的空隙全算成「体内」—— 手垂在体侧 / 搭在腿上都被判穿模
+   * （2026-12-08 实测：骨盆段补齐后基体 4 例、随机体型 2 例不落定）。裆部以下本来
+   * 就没有躯干表面，平切才是对的形状 ✓。
+   */
+  private readonly flatCapLo: boolean
+  private readonly flatCapHi: boolean
 
   constructor(
     name: string, a: THREE.Vector3, b: THREE.Vector3,
@@ -198,6 +230,10 @@ export class EllipsoidSegment {
     orientation?: THREE.Quaternion,
     profile?: (t: number) => { radiusU: number; radiusV: number },
     radial?: RadialProfile,
+    /** a 端（近端）平切端帽。 */
+    flatCapLo = false,
+    /** b 端（远端）平切端帽。 */
+    flatCapHi = flatCapLo,
   ) {
     this.name = name
     this.a = a
@@ -207,6 +243,8 @@ export class EllipsoidSegment {
     this.orientation = orientation?.clone()
     this.profile = profile
     this.radial = radial
+    this.flatCapLo = flatCapLo
+    this.flatCapHi = flatCapHi
   }
 
   /**
@@ -255,6 +293,13 @@ export class EllipsoidSegment {
     const relU = rel.dot(u)
     const relV = rel.dot(v)
     if (t < 0 || t > len) {
+      if ((t < 0 ? this.flatCapLo : this.flatCapHi) && this.radial !== undefined) {
+        // 平切端帽：径向按端带的角向剖面，轴向按越界量，两者都在体内才算体内
+        //（取较大者 = 到最近表面的距离；角点处比欧氏距离略小，符号可靠 ✓）
+        const d = Math.hypot(relU, relV)
+        const surface = this.radial.at(t < 0 ? 0 : 1, Math.atan2(relV, relU))
+        return Math.max(d - surface, t < 0 ? -t : t - len)
+      }
       // 端点帽：近似成半径 min(a,b) 的球
       const end = t < 0 ? this.a : this.b
       return p.distanceTo(end) - Math.min(this.radiusU, this.radiusV)
@@ -349,7 +394,12 @@ export interface RadialProfile {
  * 量角向半径剖面：把段内的顶点按（轴向带 × 截面角桶）分格，
  * 每格取分位数距离 = 该方向的表面半径。
  *
- * @param bands 轴向分段数；@param buckets 截面角桶数；@param percentile 每桶取的分位数。
+ * @param bands 轴向分段数；@param buckets 截面角桶数；@param percentile 每桶均值上的收缩
+ *   系数（1.0 = 不收缩）。
+ *
+ * ⚠ 桶内聚合用**均值 × 收缩**（2026-12-09 定）：改真分位数试过，实测会把代理整体撑胖
+ * （随机体型一例前臂入头 66.8mm），已撤回。桶里混着内部结构（口腔 / 鼻道）导致均值偏小的
+ * 问题改由**收集阶段剔掉内部顶点**解决（`CloudPartDef.dropInterior`）✓。
  */
 export function measureRadialProfile(
   positions: Float32Array,
@@ -390,32 +440,52 @@ export function measureRadialProfile(
     table[bi][bk] += d
     counts[bi][bk] += 1
   }
-  // 每桶取「均值 × 收缩」近似分位数（逐桶排序再取分位数在顶点稀疏的桶不稳）：
-  // 均值代表该方向的平均表面距离；桶内顶点就是该方向的表面顶点 ✓
+  // 每桶取「均值 × 收缩」：均值代表该方向的平均表面距离；桶内顶点就是该方向的表面顶点 ✓
+  //（内部结构顶点由收集阶段剔掉，见 CloudPartDef.dropInterior）
   const surf: number[][] = table.map((row, i) => row.map((sum, j) => {
     const n = counts[i][j]
     if (n === 0) return 0
     return (sum / n) * percentile
   }))
-  // 空桶用邻桶补（环形插值）
+  // 空桶 / 空带的补法（2026-12-08 重写）。
+  //
+  // 旧实现只在同带 ±3 桶内找邻居，找不到就塌成 0.05（5cm）。顶点稀疏的段摊到
+  // bands×buckets 格上（骨盆 / 下腹 ~100 个顶点 → 12×16 = 192 格）大半张表是 5cm，
+  // 读数比真面小 10cm 以上：判据「手在骨盆外」而网格里手在骨盆里（假阴性）✗。
+  // 新补法：① 同带环上找**最近**的非空桶（两侧等距取平均）；② 同带全空就跨带找
+  // 最近的（轴向差按整圈桶数加权，优先同桶）；③ 全表都空才退到占位值。
+  // 只用**原始非空**格补（先快照再填）⇒ 结果与遍历顺序无关，确定性 ✓。
+  const orig = surf.map((row) => row.slice())
+  const ringDist = (j1: number, j2: number): number => {
+    const d = Math.abs(j1 - j2)
+    return Math.min(d, buckets - d)
+  }
+  let tableMax = 0
+  for (const row of orig) for (const v of row) if (v > tableMax) tableMax = v
   for (let i = 0; i < bands; i++) {
     for (let j = 0; j < buckets; j++) {
-      if (surf[i][j] > 0) continue
-      for (const off of [1, -1, 2, -2, 3, -3]) {
-        const jj = (j + off + buckets * 4) % buckets
-        if (surf[i][jj] > 0) { surf[i][j] = surf[i][jj]; break }
+      if (orig[i][j] > 0) continue
+      let filled = 0
+      for (let d = 1; d <= Math.floor(buckets / 2) && filled === 0; d++) {
+        const up = orig[i][(j + d) % buckets]
+        const dn = orig[i][(j - d + buckets) % buckets]
+        if (up > 0 && dn > 0) filled = (up + dn) / 2
+        else if (up > 0) filled = up
+        else if (dn > 0) filled = dn
       }
-      if (surf[i][j] === 0) surf[i][j] = 0.05
-    }
-  }
-  // 轴向空带用邻带补
-  for (let j = 0; j < buckets; j++) {
-    for (let i = 0; i < bands; i++) {
-      if (surf[i][j] > 0) continue
-      for (const off of [1, -1, 2, -2]) {
-        const ii = i + off
-        if (ii >= 0 && ii < bands && surf[ii][j] > 0) { surf[i][j] = surf[ii][j]; break }
+      if (filled === 0) {
+        let bestD = Infinity
+        for (let ii = 0; ii < bands; ii++) {
+          for (let jj = 0; jj < buckets; jj++) {
+            const v = orig[ii][jj]
+            if (v <= 0) continue
+            // 轴向差按整圈桶数加权：跨一带 ≈ 跨一整圈
+            const d = Math.abs(ii - i) * buckets + ringDist(jj, j)
+            if (d < bestD) { bestD = d; filled = v }
+          }
+        }
       }
+      surf[i][j] = filled > 0 ? filled : (tableMax > 0 ? tableMax : 0.05)
     }
   }
   return {
@@ -923,27 +993,50 @@ export class CollisionSurface {
   /** 射线经过的格子（3D DDA，Amanatides–Woo）。 */
   private rayCells(p: THREE.Vector3, dir: THREE.Vector3): number[][] {
     const cs = this.cellSize
-    const cell = this.cellIndex(p)
     // ⚠ THREE.Vector3 **不支持数字下标**（dir[0] 是 undefined，不是 dir.x），
     //   早先版本写 dir[a] 导致 tMax 全是 NaN，射线一步都没走、永远打不中任何面。
     //   所以先把三个分量取成普通数组再按下标用。
     const d = [dir.x, dir.y, dir.z]
+    const dim = [this.gridDim.x, this.gridDim.y, this.gridDim.z]
+    const lo = [this.gridMin.x, this.gridMin.y, this.gridMin.z]
+    const hi = [lo[0] + dim[0] * cs, lo[1] + dim[1] * cs, lo[2] + dim[2] * cs]
+
+    // ① 先把射线裁到网格包围盒：起点在网格外时不能直接 break（那样这条射线一个面
+    //    都不会被测到，raycast 恒 null、奇偶穿越恒 0，等于「体外」这个结论是白捡的）。
+    //    2026-12-10 的量具自检（tests/contact-raycast.spec.ts）就是靠「从盒外朝盒子打」
+    //    这条用例抓出来的。裁剪只影响走哪几格，不影响命中距离：rayFaceT 用的仍是
+    //    调用方给的原始原点。
+    let tEnter = 0
+    let tExit = Infinity
+    for (let a = 0; a < 3; a++) {
+      const o = p.getComponent(a)
+      if (d[a] === 0) {
+        if (o < lo[a] || o > hi[a]) return []
+        continue
+      }
+      const t0 = (lo[a] - o) / d[a]
+      const t1 = (hi[a] - o) / d[a]
+      tEnter = Math.max(tEnter, Math.min(t0, t1))
+      tExit = Math.min(tExit, Math.max(t0, t1))
+    }
+    if (tEnter > tExit) return []
+    const start = tEnter > 0 ? p.clone().addScaledVector(dir, tEnter) : p
+
     const step = [Math.sign(d[0]), Math.sign(d[1]), Math.sign(d[2])]
     const tDelta = [
       d[0] !== 0 ? Math.abs(cs / d[0]) : Infinity,
       d[1] !== 0 ? Math.abs(cs / d[1]) : Infinity,
       d[2] !== 0 ? Math.abs(cs / d[2]) : Infinity,
     ]
-    const dim = [this.gridDim.x, this.gridDim.y, this.gridDim.z]
     const tMax: number[] = []
+    const ci: number[] = []
     for (let a = 0; a < 3; a++) {
-      const axis = a === 0 ? 'x' : a === 1 ? 'y' : 'z'
-      const o = p[axis] - this.gridMin[axis]
-      const c = Math.floor(o / cs)
-      const next = (c + (step[a] > 0 ? 1 : 0)) * cs + this.gridMin[axis]
-      tMax.push(d[a] !== 0 ? (next - p[axis]) / d[a] : Infinity)
+      const o = start.getComponent(a) - lo[a]
+      const c = Math.min(dim[a] - 1, Math.max(0, Math.floor(o / cs)))
+      const next = (c + (step[a] > 0 ? 1 : 0)) * cs + lo[a]
+      tMax.push(d[a] !== 0 ? (next - start.getComponent(a)) / d[a] : Infinity)
+      ci.push(c)
     }
-    const ci = [cell.x, cell.y, cell.z]
     const out: number[][] = []
     for (let iter = 0; iter < 1024; iter++) {
       out.push([ci[0], ci[1], ci[2]])
@@ -968,10 +1061,15 @@ export class CollisionSurface {
     const det = e1.dot(h)
     if (Math.abs(det) < 1e-12) return null
     const inv = 1 / det
-    const s = new THREE.Vector3().subVectors(a, p)
+    // ⚠ s 必须是「射线原点 − 顶点 a」（不是 a − 原点）。早先写成 subVectors(a, p)，
+    //   u 被整体取负，三角形内部命中全被 `u < 0` 拒掉（实测 540 个面片 0 命中），
+    //   于是 raycast 恒 null → profile() 恒 null → depth() 恒 0、gap() 恒 Infinity，
+    //   穿深门禁全线报「无穿模」。q 的叉乘顺序与 s 的符号是配套的，两个一起写反时
+    //   q 恰好抵消成正确值、只有 u 反，所以当时 v / t 看着是对的，掩盖了问题。
+    const s = new THREE.Vector3().subVectors(p, a)
     const u = inv * s.dot(h)
     if (u < 0 || u > 1) return null
-    const q = new THREE.Vector3().crossVectors(e1, s)
+    const q = new THREE.Vector3().crossVectors(s, e1)
     const vv = inv * dir.dot(q)
     if (vv < 0 || u + vv > 1) return null
     const tt = inv * e2.dot(q)

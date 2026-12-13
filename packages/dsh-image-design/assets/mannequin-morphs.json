@@ -1,929 +1,1416 @@
 {
-  "version": 2,
+  "version": 4,
+  "encoding": "i16-scaled",
   "sourceCommit": "a8bc2d54ff0ac92e78ff71431b1023eda42bf482",
-  "baseMesh": "MakeHuman HM08 (CC0), body = 前 13380 顶点",
+  "baseMesh": "MakeHuman HM08 (CC0), 19158 顶点（body = 前 13380，其后是 helper / joint 立方体）",
+  "vertexCount": 19158,
+  "bodyVertexCount": 13380,
   "unit": "base 与 target 位移均为分米制；围度测量求和后 ×10 得 cm",
-  "byteOrder": "little-endian; morph = u32 count + (u16 vertexIndex + f32 dx + f32 dy + f32 dz) × count",
+  "byteOrder": "little-endian; morph = u32 count + f32 scale + (u16 vertexIndex + i16 dx + i16 dy + i16 dz) × count",
   "morphs": {
     "armslegs/l-hand-fingers-diameter-decr": {
       "offset": 0,
       "count": 1461,
-      "bytes": 20458
+      "bytes": 11696,
+      "scale": 7.934812463759269e-7
     },
     "armslegs/l-hand-fingers-diameter-incr": {
-      "offset": 20458,
+      "offset": 11696,
       "count": 1474,
-      "bytes": 20640
+      "bytes": 11800,
+      "scale": 7.324442274239327e-7
     },
     "armslegs/l-hand-fingers-length-decr": {
-      "offset": 41098,
-      "count": 1280,
-      "bytes": 17924
+      "offset": 23496,
+      "count": 1392,
+      "bytes": 11144,
+      "scale": 0.000003845332193975646
     },
     "armslegs/l-hand-fingers-length-incr": {
-      "offset": 59022,
-      "count": 1266,
-      "bytes": 17728
+      "offset": 34640,
+      "count": 1378,
+      "bytes": 11032,
+      "scale": 0.0000097964415417951
     },
     "armslegs/l-hand-scale-decr": {
-      "offset": 76750,
-      "count": 1689,
-      "bytes": 23650
+      "offset": 45672,
+      "count": 1897,
+      "bytes": 15184,
+      "scale": 0.000010254219183935057
     },
     "armslegs/l-hand-scale-incr": {
-      "offset": 100400,
-      "count": 1689,
-      "bytes": 23650
+      "offset": 60856,
+      "count": 1897,
+      "bytes": 15184,
+      "scale": 0.000015808587908566548
     },
     "armslegs/l-leg-valgus-decr": {
-      "offset": 124050,
-      "count": 574,
-      "bytes": 8040
+      "offset": 76040,
+      "count": 1223,
+      "bytes": 9792,
+      "scale": 0.000015839106418042542
     },
     "armslegs/l-leg-valgus-incr": {
-      "offset": 132090,
-      "count": 475,
-      "bytes": 6654
+      "offset": 85832,
+      "count": 840,
+      "bytes": 6728,
+      "scale": 0.000013885921811578722
     },
     "armslegs/l-lowerarm-fat-decr": {
-      "offset": 138744,
-      "count": 166,
-      "bytes": 2328
+      "offset": 92560,
+      "count": 297,
+      "bytes": 2384,
+      "scale": 0.000003021332438123722
     },
     "armslegs/l-lowerarm-fat-incr": {
-      "offset": 141072,
-      "count": 421,
-      "bytes": 5898
+      "offset": 94944,
+      "count": 585,
+      "bytes": 4688,
+      "scale": 0.0000059511093478194525
     },
     "armslegs/l-lowerarm-muscle-decr": {
-      "offset": 146970,
+      "offset": 99632,
       "count": 226,
-      "bytes": 3168
+      "bytes": 1816,
+      "scale": 0.0000018616290780358288
     },
     "armslegs/l-lowerarm-muscle-incr": {
-      "offset": 150138,
-      "count": 155,
-      "bytes": 2174
+      "offset": 101448,
+      "count": 237,
+      "bytes": 1904,
+      "scale": 0.0000032654805139316997
     },
     "armslegs/l-lowerleg-muscle-decr": {
-      "offset": 152312,
-      "count": 172,
-      "bytes": 2412
+      "offset": 103352,
+      "count": 295,
+      "bytes": 2368,
+      "scale": 0.000004821924497207557
     },
     "armslegs/l-lowerleg-muscle-incr": {
-      "offset": 154724,
-      "count": 176,
-      "bytes": 2468
+      "offset": 105720,
+      "count": 304,
+      "bytes": 2440,
+      "scale": 0.000009826960051271096
     },
     "armslegs/l-upperarm-muscle-decr": {
-      "offset": 157192,
-      "count": 212,
-      "bytes": 2972
+      "offset": 108160,
+      "count": 321,
+      "bytes": 2576,
+      "scale": 0.0000025940733054597613
     },
     "armslegs/l-upperarm-muscle-incr": {
-      "offset": 160164,
-      "count": 209,
-      "bytes": 2930
+      "offset": 110736,
+      "count": 319,
+      "bytes": 2560,
+      "scale": 0.000004364146855067598
     },
     "armslegs/l-upperleg-muscle-decr": {
-      "offset": 163094,
-      "count": 281,
-      "bytes": 3938
+      "offset": 113296,
+      "count": 431,
+      "bytes": 3456,
+      "scale": 0.000004303109836115604
     },
     "armslegs/l-upperleg-muscle-incr": {
-      "offset": 167032,
-      "count": 262,
-      "bytes": 3672
+      "offset": 116752,
+      "count": 474,
+      "bytes": 3800,
+      "scale": 0.000004699850459303568
     },
     "armslegs/r-hand-fingers-diameter-decr": {
-      "offset": 170704,
+      "offset": 120552,
       "count": 1461,
-      "bytes": 20458
+      "bytes": 11696,
+      "scale": 7.934812463759269e-7
     },
     "armslegs/r-hand-fingers-diameter-incr": {
-      "offset": 191162,
+      "offset": 132248,
       "count": 1474,
-      "bytes": 20640
+      "bytes": 11800,
+      "scale": 7.324442274239327e-7
     },
     "armslegs/r-hand-fingers-length-decr": {
-      "offset": 211802,
-      "count": 1280,
-      "bytes": 17924
+      "offset": 144048,
+      "count": 1392,
+      "bytes": 11144,
+      "scale": 0.000003845332193975646
     },
     "armslegs/r-hand-fingers-length-incr": {
-      "offset": 229726,
-      "count": 1266,
-      "bytes": 17728
+      "offset": 155192,
+      "count": 1378,
+      "bytes": 11032,
+      "scale": 0.0000097964415417951
     },
     "armslegs/r-hand-scale-decr": {
-      "offset": 247454,
-      "count": 1689,
-      "bytes": 23650
+      "offset": 166224,
+      "count": 1897,
+      "bytes": 15184,
+      "scale": 0.000010254219183935057
     },
     "armslegs/r-hand-scale-incr": {
-      "offset": 271104,
-      "count": 1689,
-      "bytes": 23650
+      "offset": 181408,
+      "count": 1897,
+      "bytes": 15184,
+      "scale": 0.000015808587908566548
     },
     "armslegs/r-leg-valgus-decr": {
-      "offset": 294754,
-      "count": 574,
-      "bytes": 8040
+      "offset": 196592,
+      "count": 1223,
+      "bytes": 9792,
+      "scale": 0.000015839106418042542
     },
     "armslegs/r-leg-valgus-incr": {
-      "offset": 302794,
-      "count": 475,
-      "bytes": 6654
+      "offset": 206384,
+      "count": 840,
+      "bytes": 6728,
+      "scale": 0.000013885921811578722
     },
     "armslegs/r-lowerarm-fat-decr": {
-      "offset": 309448,
-      "count": 166,
-      "bytes": 2328
+      "offset": 213112,
+      "count": 297,
+      "bytes": 2384,
+      "scale": 0.000003021332438123722
     },
     "armslegs/r-lowerarm-fat-incr": {
-      "offset": 311776,
-      "count": 421,
-      "bytes": 5898
+      "offset": 215496,
+      "count": 585,
+      "bytes": 4688,
+      "scale": 0.0000059511093478194525
     },
     "armslegs/r-lowerarm-muscle-decr": {
-      "offset": 317674,
+      "offset": 220184,
       "count": 226,
-      "bytes": 3168
+      "bytes": 1816,
+      "scale": 0.0000018616290780358288
     },
     "armslegs/r-lowerarm-muscle-incr": {
-      "offset": 320842,
-      "count": 155,
-      "bytes": 2174
+      "offset": 222000,
+      "count": 237,
+      "bytes": 1904,
+      "scale": 0.0000032654805139316997
     },
     "armslegs/r-lowerleg-muscle-decr": {
-      "offset": 323016,
-      "count": 172,
-      "bytes": 2412
+      "offset": 223904,
+      "count": 295,
+      "bytes": 2368,
+      "scale": 0.000004821924497207557
     },
     "armslegs/r-lowerleg-muscle-incr": {
-      "offset": 325428,
-      "count": 168,
-      "bytes": 2356
+      "offset": 226272,
+      "count": 292,
+      "bytes": 2344,
+      "scale": 0.000009826960051271096
     },
     "armslegs/r-upperarm-muscle-decr": {
-      "offset": 327784,
-      "count": 212,
-      "bytes": 2972
+      "offset": 228616,
+      "count": 321,
+      "bytes": 2576,
+      "scale": 0.0000025940733054597613
     },
     "armslegs/r-upperarm-muscle-incr": {
-      "offset": 330756,
-      "count": 209,
-      "bytes": 2930
+      "offset": 231192,
+      "count": 319,
+      "bytes": 2560,
+      "scale": 0.000004364146855067598
     },
     "armslegs/r-upperleg-muscle-decr": {
-      "offset": 333686,
-      "count": 281,
-      "bytes": 3938
+      "offset": 233752,
+      "count": 431,
+      "bytes": 3456,
+      "scale": 0.000004303109836115604
     },
     "armslegs/r-upperleg-muscle-incr": {
-      "offset": 337624,
-      "count": 262,
-      "bytes": 3672
+      "offset": 237208,
+      "count": 474,
+      "bytes": 3800,
+      "scale": 0.000004699850459303568
     },
     "bodyshapes/bodyshapes-elvs-fem-apple": {
-      "offset": 341296,
-      "count": 2772,
-      "bytes": 38812
+      "offset": 241008,
+      "count": 4196,
+      "bytes": 33576,
+      "scale": 0.000009491256447035127
     },
     "bodyshapes/bodyshapes-elvs-fem-neat-hourglass": {
-      "offset": 380108,
-      "count": 2454,
-      "bytes": 34360
+      "offset": 274584,
+      "count": 3977,
+      "bytes": 31824,
+      "scale": 0.000004974517044587543
     },
     "bodyshapes/bodyshapes-elvs-fem-rectangle": {
-      "offset": 414468,
-      "count": 2475,
-      "bytes": 34654
+      "offset": 306408,
+      "count": 3237,
+      "bytes": 25904,
+      "scale": 0.000004333628345591601
     },
     "bodyshapes/bodyshapes-elvs-fem-triangle": {
-      "offset": 449122,
-      "count": 2793,
-      "bytes": 39106
+      "offset": 332312,
+      "count": 4467,
+      "bytes": 35744,
+      "scale": 0.000008636738181707204
     },
     "bodyshapes/bodyshapes-elvs-man-apple": {
-      "offset": 488228,
-      "count": 1831,
-      "bytes": 25638
+      "offset": 368056,
+      "count": 2678,
+      "bytes": 21432,
+      "scale": 0.000008362071596423232
     },
     "bodyshapes/bodyshapes-elvs-man-rectangle": {
-      "offset": 513866,
-      "count": 845,
-      "bytes": 11834
+      "offset": 389488,
+      "count": 1693,
+      "bytes": 13552,
+      "scale": 0.000006744590594195379
     },
     "bodyshapes/bodyshapes-elvs-man-trapezoid": {
-      "offset": 525700,
-      "count": 2600,
-      "bytes": 36404
+      "offset": 403040,
+      "count": 3460,
+      "bytes": 27688,
+      "scale": 0.000004852443006683554
     },
     "bodyshapes/bodyshapes-elvs-man-triangle": {
-      "offset": 562104,
-      "count": 2144,
-      "bytes": 30020
+      "offset": 430728,
+      "count": 3145,
+      "bytes": 25168,
+      "scale": 0.000007263405255287331
     },
     "breast/breast-dist-decr": {
-      "offset": 592124,
-      "count": 297,
-      "bytes": 4162
+      "offset": 455896,
+      "count": 380,
+      "bytes": 3048,
+      "scale": 0.00001001007110812708
     },
     "breast/breast-dist-incr": {
-      "offset": 596286,
-      "count": 290,
-      "bytes": 4064
+      "offset": 458944,
+      "count": 488,
+      "bytes": 3912,
+      "scale": 0.000007751701406903286
     },
     "breast/breast-point-decr": {
-      "offset": 600350,
-      "count": 283,
-      "bytes": 3966
+      "offset": 462856,
+      "count": 408,
+      "bytes": 3272,
+      "scale": 0.000003784295175023652
     },
     "breast/breast-point-incr": {
-      "offset": 604316,
-      "count": 210,
-      "bytes": 2944
+      "offset": 466128,
+      "count": 264,
+      "bytes": 2120,
+      "scale": 0.000008514664143803218
     },
     "breast/breast-trans-down": {
-      "offset": 607260,
-      "count": 593,
-      "bytes": 8306
+      "offset": 468248,
+      "count": 889,
+      "bytes": 7120,
+      "scale": 0.000010071108127079073
     },
     "breast/breast-trans-up": {
-      "offset": 615566,
-      "count": 583,
-      "bytes": 8166
+      "offset": 475368,
+      "count": 878,
+      "bytes": 7032,
+      "scale": 0.0000054322946867275
     },
     "breast/breast-volume-vert-down": {
-      "offset": 623732,
-      "count": 244,
-      "bytes": 3420
+      "offset": 482400,
+      "count": 278,
+      "bytes": 2232,
+      "scale": 0.000004272591326639607
     },
     "breast/breast-volume-vert-up": {
-      "offset": 627152,
-      "count": 369,
-      "bytes": 5170
+      "offset": 484632,
+      "count": 601,
+      "bytes": 4816,
+      "scale": 0.0000056154057435834835
     },
     "breast/female-young-averagemuscle-averageweight-averagecup-maxfirmness": {
-      "offset": 632322,
+      "offset": 489448,
       "count": 284,
-      "bytes": 3980
+      "bytes": 2280,
+      "scale": 0.0000023194067201757864
     },
     "breast/female-young-averagemuscle-averageweight-averagecup-minfirmness": {
-      "offset": 636302,
-      "count": 252,
-      "bytes": 3532
+      "offset": 491728,
+      "count": 338,
+      "bytes": 2712,
+      "scale": 0.000005035554063539537
     },
     "breast/female-young-averagemuscle-averageweight-maxcup-averagefirmness": {
-      "offset": 639834,
-      "count": 404,
-      "bytes": 5660
+      "offset": 494440,
+      "count": 700,
+      "bytes": 5608,
+      "scale": 0.00002639851069673757
     },
     "breast/female-young-averagemuscle-averageweight-maxcup-maxfirmness": {
-      "offset": 645494,
-      "count": 408,
-      "bytes": 5716
+      "offset": 500048,
+      "count": 704,
+      "bytes": 5640,
+      "scale": 0.000022492141483809932
     },
     "breast/female-young-averagemuscle-averageweight-maxcup-minfirmness": {
-      "offset": 651210,
-      "count": 463,
-      "bytes": 6486
+      "offset": 505688,
+      "count": 864,
+      "bytes": 6920,
+      "scale": 0.000039918210394604326
     },
     "breast/female-young-averagemuscle-averageweight-mincup-averagefirmness": {
-      "offset": 657696,
-      "count": 402,
-      "bytes": 5632
+      "offset": 512608,
+      "count": 540,
+      "bytes": 4328,
+      "scale": 0.000007324442274239326
     },
     "breast/female-young-averagemuscle-averageweight-mincup-maxfirmness": {
-      "offset": 663328,
-      "count": 402,
-      "bytes": 5632
+      "offset": 516936,
+      "count": 540,
+      "bytes": 4328,
+      "scale": 0.000007324442274239326
     },
     "breast/female-young-averagemuscle-averageweight-mincup-minfirmness": {
-      "offset": 668960,
-      "count": 402,
-      "bytes": 5632
+      "offset": 521264,
+      "count": 540,
+      "bytes": 4328,
+      "scale": 0.000007324442274239326
     },
     "breast/nipple-point-decr": {
-      "offset": 674592,
+      "offset": 525592,
       "count": 32,
-      "bytes": 452
+      "bytes": 264,
+      "scale": 0.000001129184850611896
     },
     "breast/nipple-point-incr": {
-      "offset": 675044,
+      "offset": 525856,
       "count": 32,
-      "bytes": 452
+      "bytes": 264,
+      "scale": 0.0000019837031159398175
     },
     "breast/nipple-size-decr": {
-      "offset": 675496,
+      "offset": 526120,
       "count": 162,
-      "bytes": 2272
+      "bytes": 1304,
+      "scale": 0.0000021362956633198035
     },
     "breast/nipple-size-incr": {
-      "offset": 677768,
+      "offset": 527424,
       "count": 32,
-      "bytes": 452
+      "bytes": 264,
+      "scale": 0.000002014221625415815
     },
     "buttocks/buttocks-volume-decr": {
-      "offset": 678220,
-      "count": 203,
-      "bytes": 2846
+      "offset": 527688,
+      "count": 375,
+      "bytes": 3008,
+      "scale": 0.00000772118289742729
     },
     "buttocks/buttocks-volume-incr": {
-      "offset": 681066,
-      "count": 526,
-      "bytes": 7368
+      "offset": 530696,
+      "count": 1103,
+      "bytes": 8832,
+      "scale": 0.000008880886257515182
     },
     "cheek/l-cheek-bones-decr": {
-      "offset": 688434,
+      "offset": 539528,
       "count": 91,
-      "bytes": 1278
+      "bytes": 736,
+      "scale": 7.629627368999298e-7
     },
     "cheek/l-cheek-bones-incr": {
-      "offset": 689712,
+      "offset": 540264,
       "count": 63,
-      "bytes": 886
+      "bytes": 512,
+      "scale": 0.000002471999267555773
     },
     "cheek/l-cheek-volume-decr": {
-      "offset": 690598,
+      "offset": 540776,
       "count": 194,
-      "bytes": 2720
+      "bytes": 1560,
+      "scale": 0.0000021057771538438064
     },
     "cheek/l-cheek-volume-incr": {
-      "offset": 693318,
+      "offset": 542336,
       "count": 229,
-      "bytes": 3210
+      "bytes": 1840,
+      "scale": 0.0000025330362865077673
     },
     "cheek/r-cheek-bones-decr": {
-      "offset": 696528,
+      "offset": 544176,
       "count": 91,
-      "bytes": 1278
+      "bytes": 736,
+      "scale": 7.629627368999298e-7
     },
     "cheek/r-cheek-bones-incr": {
-      "offset": 697806,
+      "offset": 544912,
       "count": 63,
-      "bytes": 886
+      "bytes": 512,
+      "scale": 0.000002471999267555773
     },
     "cheek/r-cheek-volume-decr": {
-      "offset": 698692,
+      "offset": 545424,
       "count": 194,
-      "bytes": 2720
+      "bytes": 1560,
+      "scale": 0.0000021057771538438064
     },
     "cheek/r-cheek-volume-incr": {
-      "offset": 701412,
+      "offset": 546984,
       "count": 229,
-      "bytes": 3210
+      "bytes": 1840,
+      "scale": 0.0000025330362865077673
     },
     "chin/chin-height-decr": {
-      "offset": 704622,
-      "count": 257,
-      "bytes": 3602
+      "offset": 548824,
+      "count": 265,
+      "bytes": 2128,
+      "scale": 0.000003021332438123722
     },
     "chin/chin-height-incr": {
-      "offset": 708224,
-      "count": 480,
-      "bytes": 6724
+      "offset": 550952,
+      "count": 555,
+      "bytes": 4448,
+      "scale": 0.000006256294442579424
     },
     "chin/chin-prominent-decr": {
-      "offset": 714948,
-      "count": 173,
-      "bytes": 2426
+      "offset": 555400,
+      "count": 188,
+      "bytes": 1512,
+      "scale": 0.0000027771843623157443
     },
     "chin/chin-prominent-incr": {
-      "offset": 717374,
-      "count": 108,
-      "bytes": 1516
+      "offset": 556912,
+      "count": 115,
+      "bytes": 928,
+      "scale": 0.0000036317026276436656
     },
     "chin/chin-width-decr": {
-      "offset": 718890,
+      "offset": 557840,
       "count": 142,
-      "bytes": 1992
+      "bytes": 1144,
+      "scale": 0.0000015564439832758566
     },
     "chin/chin-width-incr": {
-      "offset": 720882,
+      "offset": 558984,
       "count": 198,
-      "bytes": 2776
+      "bytes": 1592,
+      "scale": 0.0000036317026276436656
     },
     "ears/l-ear-scale-decr": {
-      "offset": 723658,
+      "offset": 560576,
       "count": 505,
-      "bytes": 7074
+      "bytes": 4048,
+      "scale": 0.0000029602954191717277
     },
     "ears/l-ear-scale-incr": {
-      "offset": 730732,
+      "offset": 564624,
       "count": 508,
-      "bytes": 7116
+      "bytes": 4072,
+      "scale": 0.0000030518509475997192
     },
     "ears/r-ear-scale-decr": {
-      "offset": 737848,
+      "offset": 568696,
       "count": 505,
-      "bytes": 7074
+      "bytes": 4048,
+      "scale": 0.0000029602954191717277
     },
     "ears/r-ear-scale-incr": {
-      "offset": 744922,
+      "offset": 572744,
       "count": 508,
-      "bytes": 7116
+      "bytes": 4072,
+      "scale": 0.0000030518509475997192
     },
     "eyebrows/eyebrows-angle-down": {
-      "offset": 752038,
+      "offset": 576816,
       "count": 554,
-      "bytes": 7760
+      "bytes": 4440,
+      "scale": 0.0000028077028717917418
     },
     "eyebrows/eyebrows-angle-up": {
-      "offset": 759798,
+      "offset": 581256,
       "count": 314,
-      "bytes": 4400
+      "bytes": 2520,
+      "scale": 0.0000024414807580797754
     },
     "eyes/l-eye-scale-decr": {
-      "offset": 764198,
-      "count": 469,
-      "bytes": 6570
+      "offset": 583776,
+      "count": 594,
+      "bytes": 4760,
+      "scale": 9.46073793755913e-7
     },
     "eyes/l-eye-scale-incr": {
-      "offset": 770768,
-      "count": 502,
-      "bytes": 7032
+      "offset": 588536,
+      "count": 627,
+      "bytes": 5024,
+      "scale": 7.629627368999298e-7
     },
     "eyes/r-eye-scale-decr": {
-      "offset": 777800,
-      "count": 469,
-      "bytes": 6570
+      "offset": 593560,
+      "count": 594,
+      "bytes": 4760,
+      "scale": 9.46073793755913e-7
     },
     "eyes/r-eye-scale-incr": {
-      "offset": 784370,
-      "count": 469,
-      "bytes": 6570
+      "offset": 598320,
+      "count": 594,
+      "bytes": 4760,
+      "scale": 7.629627368999298e-7
     },
     "forehead/forehead-scale-vert-decr": {
-      "offset": 790940,
-      "count": 144,
-      "bytes": 2020
+      "offset": 603080,
+      "count": 328,
+      "bytes": 2632,
+      "scale": 0.000006653035065767388
     },
     "forehead/forehead-scale-vert-incr": {
-      "offset": 792960,
-      "count": 140,
-      "bytes": 1964
+      "offset": 605712,
+      "count": 324,
+      "bytes": 2600,
+      "scale": 0.000012482070375682851
     },
     "forehead/forehead-temple-decr": {
-      "offset": 794924,
+      "offset": 608312,
       "count": 104,
-      "bytes": 1460
+      "bytes": 840,
+      "scale": 0.000002471999267555773
     },
     "forehead/forehead-temple-incr": {
-      "offset": 796384,
-      "count": 258,
-      "bytes": 3616
+      "offset": 609152,
+      "count": 334,
+      "bytes": 2680,
+      "scale": 0.0000019837031159398175
     },
     "head/head-age-decr": {
-      "offset": 800000,
-      "count": 3581,
-      "bytes": 50138
+      "offset": 611832,
+      "count": 4246,
+      "bytes": 33976,
+      "scale": 0.0000015259254737998596
     },
     "head/head-age-incr": {
-      "offset": 850138,
-      "count": 2888,
-      "bytes": 40436
+      "offset": 645808,
+      "count": 3195,
+      "bytes": 25568,
+      "scale": 9.765923032319102e-7
     },
     "head/head-fat-decr": {
-      "offset": 890574,
+      "offset": 671376,
       "count": 794,
-      "bytes": 11120
+      "bytes": 6360,
+      "scale": 0.0000021668141727958005
     },
     "head/head-fat-incr": {
-      "offset": 901694,
+      "offset": 677736,
       "count": 742,
-      "bytes": 10392
+      "bytes": 5944,
+      "scale": 0.0000034180730613116856
     },
     "head/head-oval": {
-      "offset": 912086,
-      "count": 1885,
-      "bytes": 26394
+      "offset": 683680,
+      "count": 2143,
+      "bytes": 17152,
+      "scale": 0.000004821924497207557
     },
     "head/head-round": {
-      "offset": 938480,
-      "count": 1786,
-      "bytes": 25008
+      "offset": 700832,
+      "count": 1974,
+      "bytes": 15800,
+      "scale": 0.0000037537766655476546
     },
     "head/head-scale-depth-decr": {
-      "offset": 963488,
-      "count": 3554,
-      "bytes": 49760
+      "offset": 716632,
+      "count": 4673,
+      "bytes": 37392,
+      "scale": 0.000003357036042359691
     },
     "head/head-scale-depth-incr": {
-      "offset": 1013248,
-      "count": 3590,
-      "bytes": 50264
+      "offset": 754024,
+      "count": 4709,
+      "bytes": 37680,
+      "scale": 0.000005249183629871517
     },
     "head/head-scale-horiz-decr": {
-      "offset": 1063512,
-      "count": 4160,
-      "bytes": 58244
+      "offset": 791704,
+      "count": 5210,
+      "bytes": 41688,
+      "scale": 0.000005188146610919523
     },
     "head/head-scale-horiz-incr": {
-      "offset": 1121756,
-      "count": 4160,
-      "bytes": 58244
+      "offset": 833392,
+      "count": 5240,
+      "bytes": 41928,
+      "scale": 0.000006744590594195379
     },
     "head/head-scale-vert-decr": {
-      "offset": 1180000,
-      "count": 4211,
-      "bytes": 58958
+      "offset": 875320,
+      "count": 5299,
+      "bytes": 42400,
+      "scale": 0.000007049775688955352
     },
     "head/head-scale-vert-incr": {
-      "offset": 1238958,
-      "count": 4247,
-      "bytes": 59462
+      "offset": 917720,
+      "count": 5303,
+      "bytes": 42432,
+      "scale": 0.000009613330484939116
     },
     "head/head-square": {
-      "offset": 1298420,
-      "count": 537,
-      "bytes": 7522
+      "offset": 960152,
+      "count": 693,
+      "bytes": 5552,
+      "scale": 0.000003234962004455702
     },
     "hip/hip-scale-depth-decr": {
-      "offset": 1305942,
-      "count": 1198,
-      "bytes": 16776
+      "offset": 965704,
+      "count": 2548,
+      "bytes": 20392,
+      "scale": 0.000011017181920834985
     },
     "hip/hip-scale-depth-incr": {
-      "offset": 1322718,
-      "count": 1190,
-      "bytes": 16664
+      "offset": 986096,
+      "count": 2534,
+      "bytes": 20280,
+      "scale": 0.000012085329752494889
     },
     "hip/hip-scale-horiz-decr": {
-      "offset": 1339382,
-      "count": 1110,
-      "bytes": 15544
+      "offset": 1006376,
+      "count": 2140,
+      "bytes": 17128,
+      "scale": 0.000012085329752494889
     },
     "hip/hip-scale-horiz-incr": {
-      "offset": 1354926,
-      "count": 1110,
-      "bytes": 15544
+      "offset": 1023504,
+      "count": 2140,
+      "bytes": 17128,
+      "scale": 0.000012085329752494889
     },
     "hip/hip-scale-vert-decr": {
-      "offset": 1370470,
-      "count": 1092,
-      "bytes": 15292
+      "offset": 1040632,
+      "count": 2287,
+      "bytes": 18304,
+      "scale": 0.000010925626392406995
     },
     "hip/hip-scale-vert-incr": {
-      "offset": 1385762,
-      "count": 1082,
-      "bytes": 15152
+      "offset": 1058936,
+      "count": 2266,
+      "bytes": 18136,
+      "scale": 0.000010925626392406995
+    },
+    "macrodetails/african-female-old": {
+      "offset": 1077072,
+      "count": 19158,
+      "bytes": 153272,
+      "scale": 0.000027680288094729455
+    },
+    "macrodetails/african-female-young": {
+      "offset": 1230344,
+      "count": 19158,
+      "bytes": 153272,
+      "scale": 0.000025605029450361644
+    },
+    "macrodetails/african-male-old": {
+      "offset": 1383616,
+      "count": 19158,
+      "bytes": 153272,
+      "scale": 0.00005087435529648732
+    },
+    "macrodetails/african-male-young": {
+      "offset": 1536888,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.000057985168004394665
+    },
+    "macrodetails/asian-female-old": {
+      "offset": 1690096,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.00005618457594531083
+    },
+    "macrodetails/asian-female-young": {
+      "offset": 1843304,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.000053132724997711116
+    },
+    "macrodetails/asian-male-old": {
+      "offset": 1996512,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.00003140354625080111
+    },
+    "macrodetails/asian-male-young": {
+      "offset": 2149720,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.00003439436017944884
+    },
+    "macrodetails/caucasian-female-old": {
+      "offset": 2302928,
+      "count": 19156,
+      "bytes": 153256,
+      "scale": 0.000030457472457045197
     },
     "macrodetails/caucasian-female-young": {
-      "offset": 1400914,
-      "count": 13380,
-      "bytes": 187324
+      "offset": 2456184,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.000028748435926389353
+    },
+    "macrodetails/caucasian-male-old": {
+      "offset": 2609392,
+      "count": 19158,
+      "bytes": 153272,
+      "scale": 0.00003555406353953673
     },
     "macrodetails/caucasian-male-young": {
-      "offset": 1588238,
-      "count": 13380,
-      "bytes": 187324
+      "offset": 2762664,
+      "count": 19150,
+      "bytes": 153208,
+      "scale": 0.00004052858058412428
+    },
+    "macrodetails/proportions/female-old-averagemuscle-averageweight-idealproportions": {
+      "offset": 2915872,
+      "count": 19058,
+      "bytes": 152472,
+      "scale": 0.000015167699209570604
+    },
+    "macrodetails/proportions/female-old-averagemuscle-averageweight-uncommonproportions": {
+      "offset": 3068344,
+      "count": 17854,
+      "bytes": 142840,
+      "scale": 0.0000062868129520554214
+    },
+    "macrodetails/proportions/female-young-averagemuscle-averageweight-idealproportions": {
+      "offset": 3211184,
+      "count": 19058,
+      "bytes": 152472,
+      "scale": 0.000015167699209570604
+    },
+    "macrodetails/proportions/female-young-averagemuscle-averageweight-uncommonproportions": {
+      "offset": 3363656,
+      "count": 17854,
+      "bytes": 142840,
+      "scale": 0.0000062868129520554214
+    },
+    "macrodetails/proportions/male-old-averagemuscle-averageweight-idealproportions": {
+      "offset": 3506496,
+      "count": 9229,
+      "bytes": 73840,
+      "scale": 0.000010620441297647022
+    },
+    "macrodetails/proportions/male-old-averagemuscle-averageweight-uncommonproportions": {
+      "offset": 3580336,
+      "count": 10031,
+      "bytes": 80256,
+      "scale": 0.000009491256447035127
+    },
+    "macrodetails/proportions/male-young-averagemuscle-averageweight-idealproportions": {
+      "offset": 3660592,
+      "count": 9378,
+      "bytes": 75032,
+      "scale": 0.000011993774224066897
+    },
+    "macrodetails/proportions/male-young-averagemuscle-averageweight-uncommonproportions": {
+      "offset": 3735624,
+      "count": 9810,
+      "bytes": 78488,
+      "scale": 0.000009491256447035127
+    },
+    "macrodetails/universal-female-old-averagemuscle-maxweight": {
+      "offset": 3814112,
+      "count": 7453,
+      "bytes": 59632,
+      "scale": 0.000006561479537339396
+    },
+    "macrodetails/universal-female-old-averagemuscle-minweight": {
+      "offset": 3873744,
+      "count": 7001,
+      "bytes": 56016,
+      "scale": 0.000010834070863979003
+    },
+    "macrodetails/universal-female-old-maxmuscle-averageweight": {
+      "offset": 3929760,
+      "count": 6614,
+      "bytes": 52920,
+      "scale": 0.000008362071596423232
+    },
+    "macrodetails/universal-female-old-maxmuscle-maxweight": {
+      "offset": 3982680,
+      "count": 7721,
+      "bytes": 61776,
+      "scale": 0.000021576586199530013
+    },
+    "macrodetails/universal-female-old-maxmuscle-minweight": {
+      "offset": 4044456,
+      "count": 6964,
+      "bytes": 55720,
+      "scale": 0.000011658070619830927
+    },
+    "macrodetails/universal-female-old-minmuscle-averageweight": {
+      "offset": 4100176,
+      "count": 5258,
+      "bytes": 42072,
+      "scale": 0.00001022370067445906
+    },
+    "macrodetails/universal-female-old-minmuscle-maxweight": {
+      "offset": 4142248,
+      "count": 9526,
+      "bytes": 76216,
+      "scale": 0.00003738517410809656
+    },
+    "macrodetails/universal-female-old-minmuscle-minweight": {
+      "offset": 4218464,
+      "count": 12239,
+      "bytes": 97920,
+      "scale": 0.000016388439588610494
+    },
+    "macrodetails/universal-female-young-averagemuscle-maxweight": {
+      "offset": 4316384,
+      "count": 6027,
+      "bytes": 48224,
+      "scale": 0.000006683553575243385
+    },
+    "macrodetails/universal-female-young-averagemuscle-minweight": {
+      "offset": 4364608,
+      "count": 6968,
+      "bytes": 55752,
+      "scale": 0.000008728293710135196
+    },
+    "macrodetails/universal-female-young-maxmuscle-averageweight": {
+      "offset": 4420360,
+      "count": 6547,
+      "bytes": 52384,
+      "scale": 0.000008087405011139256
+    },
+    "macrodetails/universal-female-young-maxmuscle-maxweight": {
+      "offset": 4472744,
+      "count": 7753,
+      "bytes": 62032,
+      "scale": 0.000021576586199530013
+    },
+    "macrodetails/universal-female-young-maxmuscle-minweight": {
+      "offset": 4534776,
+      "count": 7029,
+      "bytes": 56240,
+      "scale": 0.000009643848994415113
+    },
+    "macrodetails/universal-female-young-minmuscle-averageweight": {
+      "offset": 4591016,
+      "count": 5152,
+      "bytes": 41224,
+      "scale": 0.00001022370067445906
+    },
+    "macrodetails/universal-female-young-minmuscle-maxweight": {
+      "offset": 4632240,
+      "count": 9798,
+      "bytes": 78392,
+      "scale": 0.000028565324869533373
+    },
+    "macrodetails/universal-female-young-minmuscle-minweight": {
+      "offset": 4710632,
+      "count": 18910,
+      "bytes": 151288,
+      "scale": 0.000019775994140446183
+    },
+    "macrodetails/universal-male-old-averagemuscle-maxweight": {
+      "offset": 4861920,
+      "count": 7299,
+      "bytes": 58400,
+      "scale": 0.000006042664876247444
+    },
+    "macrodetails/universal-male-old-averagemuscle-minweight": {
+      "offset": 4920320,
+      "count": 7064,
+      "bytes": 56520,
+      "scale": 0.00000738547929319132
+    },
+    "macrodetails/universal-male-old-maxmuscle-averageweight": {
+      "offset": 4976840,
+      "count": 6947,
+      "bytes": 55584,
+      "scale": 0.00001281777397991882
+    },
+    "macrodetails/universal-male-old-maxmuscle-maxweight": {
+      "offset": 5032424,
+      "count": 8241,
+      "bytes": 65936,
+      "scale": 0.000020935697500534075
+    },
+    "macrodetails/universal-male-old-maxmuscle-minweight": {
+      "offset": 5098360,
+      "count": 7005,
+      "bytes": 56048,
+      "scale": 0.00001379436628315073
+    },
+    "macrodetails/universal-male-old-minmuscle-averageweight": {
+      "offset": 5154408,
+      "count": 7355,
+      "bytes": 58848,
+      "scale": 0.000006530961027863399
+    },
+    "macrodetails/universal-male-old-minmuscle-maxweight": {
+      "offset": 5213256,
+      "count": 11115,
+      "bytes": 88928,
+      "scale": 0.00003445539719840083
+    },
+    "macrodetails/universal-male-old-minmuscle-minweight": {
+      "offset": 5302184,
+      "count": 8596,
+      "bytes": 68776,
+      "scale": 0.000021332438123722037
+    },
+    "macrodetails/universal-male-young-averagemuscle-maxweight": {
+      "offset": 5370960,
+      "count": 7354,
+      "bytes": 58840,
+      "scale": 0.00000793481246375927
+    },
+    "macrodetails/universal-male-young-averagemuscle-minweight": {
+      "offset": 5429800,
+      "count": 7001,
+      "bytes": 56016,
+      "scale": 0.00000738547929319132
+    },
+    "macrodetails/universal-male-young-maxmuscle-averageweight": {
+      "offset": 5485816,
+      "count": 6825,
+      "bytes": 54608,
+      "scale": 0.000012695699942014831
+    },
+    "macrodetails/universal-male-young-maxmuscle-maxweight": {
+      "offset": 5540424,
+      "count": 8239,
+      "bytes": 65920,
+      "scale": 0.000025696584978789634
+    },
+    "macrodetails/universal-male-young-maxmuscle-minweight": {
+      "offset": 5606344,
+      "count": 7033,
+      "bytes": 56272,
+      "scale": 0.000012573625904110843
+    },
+    "macrodetails/universal-male-young-minmuscle-averageweight": {
+      "offset": 5662616,
+      "count": 7321,
+      "bytes": 58576,
+      "scale": 0.000013214514603106785
+    },
+    "macrodetails/universal-male-young-minmuscle-maxweight": {
+      "offset": 5721192,
+      "count": 11115,
+      "bytes": 88928,
+      "scale": 0.00003530991546372875
+    },
+    "macrodetails/universal-male-young-minmuscle-minweight": {
+      "offset": 5810120,
+      "count": 8600,
+      "bytes": 68808,
+      "scale": 0.00002023377178258614
     },
     "measure/measure-ankle-circ-decr": {
-      "offset": 1775562,
-      "count": 506,
-      "bytes": 7088
+      "offset": 5878928,
+      "count": 874,
+      "bytes": 7000,
+      "scale": 0.000004150517288735619
     },
     "measure/measure-ankle-circ-incr": {
-      "offset": 1782650,
-      "count": 506,
-      "bytes": 7088
+      "offset": 5885928,
+      "count": 874,
+      "bytes": 7000,
+      "scale": 0.000004150517288735619
     },
     "measure/measure-bust-circ-decr": {
-      "offset": 1789738,
-      "count": 1170,
-      "bytes": 16384
+      "offset": 5892928,
+      "count": 1876,
+      "bytes": 15016,
+      "scale": 0.000009491256447035127
     },
     "measure/measure-bust-circ-incr": {
-      "offset": 1806122,
-      "count": 1273,
-      "bytes": 17826
+      "offset": 5907944,
+      "count": 1972,
+      "bytes": 15784,
+      "scale": 0.000013611255226294748
     },
     "measure/measure-calf-circ-decr": {
-      "offset": 1823948,
-      "count": 404,
-      "bytes": 5660
+      "offset": 5923728,
+      "count": 776,
+      "bytes": 6216,
+      "scale": 0.000006164738914151433
     },
     "measure/measure-calf-circ-incr": {
-      "offset": 1829608,
-      "count": 404,
-      "bytes": 5660
+      "offset": 5929944,
+      "count": 776,
+      "bytes": 6216,
+      "scale": 0.000006164738914151433
     },
     "measure/measure-frontchest-dist-decr": {
-      "offset": 1835268,
-      "count": 600,
-      "bytes": 8404
+      "offset": 5936160,
+      "count": 822,
+      "bytes": 6584,
+      "scale": 0.000004516739402447584
     },
     "measure/measure-frontchest-dist-incr": {
-      "offset": 1843672,
-      "count": 533,
-      "bytes": 7466
+      "offset": 5942744,
+      "count": 693,
+      "bytes": 5552,
+      "scale": 0.000006897183141575365
     },
     "measure/measure-hips-circ-decr": {
-      "offset": 1851138,
-      "count": 692,
-      "bytes": 9692
+      "offset": 5948296,
+      "count": 1387,
+      "bytes": 11104,
+      "scale": 0.000005523850215155492
     },
     "measure/measure-hips-circ-incr": {
-      "offset": 1860830,
-      "count": 707,
-      "bytes": 9902
+      "offset": 5959400,
+      "count": 1418,
+      "bytes": 11352,
+      "scale": 0.000011078218939786981
     },
     "measure/measure-knee-circ-decr": {
-      "offset": 1870732,
-      "count": 532,
-      "bytes": 7452
+      "offset": 5970752,
+      "count": 862,
+      "bytes": 6904,
+      "scale": 0.000003662221137119663
     },
     "measure/measure-knee-circ-incr": {
-      "offset": 1878184,
-      "count": 536,
-      "bytes": 7508
+      "offset": 5977656,
+      "count": 870,
+      "bytes": 6968,
+      "scale": 0.000006134220404675436
     },
     "measure/measure-lowerarm-length-decr": {
-      "offset": 1885692,
-      "count": 3714,
-      "bytes": 52000
+      "offset": 5984624,
+      "count": 4296,
+      "bytes": 34376,
+      "scale": 0.000010620441297647022
     },
     "measure/measure-lowerarm-length-incr": {
-      "offset": 1937692,
-      "count": 3584,
-      "bytes": 50180
+      "offset": 6019000,
+      "count": 4108,
+      "bytes": 32872,
+      "scale": 0.0000162968840601825
     },
     "measure/measure-lowerleg-height-decr": {
-      "offset": 1987872,
-      "count": 2612,
-      "bytes": 36572
+      "offset": 6051872,
+      "count": 4028,
+      "bytes": 32232,
+      "scale": 0.00002044740134891812
     },
     "measure/measure-lowerleg-height-incr": {
-      "offset": 2024444,
-      "count": 2564,
-      "bytes": 35900
+      "offset": 6084104,
+      "count": 3935,
+      "bytes": 31488,
+      "scale": 0.000025055696279793692
     },
     "measure/measure-napetowaist-dist-decr": {
-      "offset": 2060344,
-      "count": 9992,
-      "bytes": 139892
+      "offset": 6115592,
+      "count": 13238,
+      "bytes": 105912,
+      "scale": 0.000015015106662190618
     },
     "measure/measure-napetowaist-dist-incr": {
-      "offset": 2200236,
-      "count": 9986,
-      "bytes": 139808
+      "offset": 6221504,
+      "count": 13223,
+      "bytes": 105792,
+      "scale": 0.000024292733542893766
     },
     "measure/measure-neck-circ-decr": {
-      "offset": 2340044,
-      "count": 384,
-      "bytes": 5380
+      "offset": 6327296,
+      "count": 505,
+      "bytes": 4048,
+      "scale": 0.000003021332438123722
     },
     "measure/measure-neck-circ-incr": {
-      "offset": 2345424,
-      "count": 672,
-      "bytes": 9412
+      "offset": 6331344,
+      "count": 833,
+      "bytes": 6672,
+      "scale": 0.0000031128879665517133
     },
     "measure/measure-neck-height-decr": {
-      "offset": 2354836,
-      "count": 4350,
-      "bytes": 60904
+      "offset": 6338016,
+      "count": 5494,
+      "bytes": 43960,
+      "scale": 0.000009155552842799158
     },
     "measure/measure-neck-height-incr": {
-      "offset": 2415740,
-      "count": 4350,
-      "bytes": 60904
+      "offset": 6381976,
+      "count": 5542,
+      "bytes": 44344,
+      "scale": 0.000011902218695638905
     },
     "measure/measure-shoulder-dist-decr": {
-      "offset": 2476644,
-      "count": 4718,
-      "bytes": 66056
+      "offset": 6426320,
+      "count": 5920,
+      "bytes": 47368,
+      "scale": 0.000004119998779259621
     },
     "measure/measure-shoulder-dist-incr": {
-      "offset": 2542700,
-      "count": 4524,
-      "bytes": 63340
+      "offset": 6473688,
+      "count": 5568,
+      "bytes": 44552,
+      "scale": 0.000007599108859523301
     },
     "measure/measure-thigh-circ-decr": {
-      "offset": 2606040,
-      "count": 548,
-      "bytes": 7676
+      "offset": 6518240,
+      "count": 890,
+      "bytes": 7128,
+      "scale": 0.00000424207281716361
     },
     "measure/measure-thigh-circ-incr": {
-      "offset": 2613716,
-      "count": 551,
-      "bytes": 7718
+      "offset": 6525368,
+      "count": 1096,
+      "bytes": 8776,
+      "scale": 0.000006469924008911404
     },
     "measure/measure-underbust-circ-decr": {
-      "offset": 2621434,
-      "count": 1137,
-      "bytes": 15922
+      "offset": 6534144,
+      "count": 2132,
+      "bytes": 17064,
+      "scale": 0.000004211554307687613
     },
     "measure/measure-underbust-circ-incr": {
-      "offset": 2637356,
-      "count": 1149,
-      "bytes": 16090
+      "offset": 6551208,
+      "count": 2181,
+      "bytes": 17456,
+      "scale": 0.00001098666341135899
     },
     "measure/measure-upperarm-circ-decr": {
-      "offset": 2653446,
-      "count": 540,
-      "bytes": 7564
+      "offset": 6568664,
+      "count": 786,
+      "bytes": 6296,
+      "scale": 0.000004669331949827571
     },
     "measure/measure-upperarm-circ-incr": {
-      "offset": 2661010,
-      "count": 540,
-      "bytes": 7564
+      "offset": 6574960,
+      "count": 786,
+      "bytes": 6296,
+      "scale": 0.000004669331949827571
     },
     "measure/measure-upperarm-length-decr": {
-      "offset": 2668574,
-      "count": 4156,
-      "bytes": 58188
+      "offset": 6581256,
+      "count": 4960,
+      "bytes": 39688,
+      "scale": 0.000010467848750267037
     },
     "measure/measure-upperarm-length-incr": {
-      "offset": 2726762,
-      "count": 4156,
-      "bytes": 58188
+      "offset": 6620944,
+      "count": 4960,
+      "bytes": 39688,
+      "scale": 0.000015045625171666616
     },
     "measure/measure-upperleg-height-decr": {
-      "offset": 2784950,
-      "count": 3309,
-      "bytes": 46330
+      "offset": 6660632,
+      "count": 5478,
+      "bytes": 43832,
+      "scale": 0.000028565324869533373
     },
     "measure/measure-upperleg-height-incr": {
-      "offset": 2831280,
-      "count": 3166,
-      "bytes": 44328
+      "offset": 6704464,
+      "count": 5340,
+      "bytes": 42728,
+      "scale": 0.00003164769432660908
     },
     "measure/measure-waist-circ-decr": {
-      "offset": 2875608,
-      "count": 862,
-      "bytes": 12072
+      "offset": 6747192,
+      "count": 1518,
+      "bytes": 12152,
+      "scale": 0.000009857478560747093
     },
     "measure/measure-waist-circ-incr": {
-      "offset": 2887680,
-      "count": 862,
-      "bytes": 12072
+      "offset": 6759344,
+      "count": 1518,
+      "bytes": 12152,
+      "scale": 0.000009857478560747093
     },
     "measure/measure-waisttohip-dist-decr": {
-      "offset": 2899752,
-      "count": 10120,
-      "bytes": 141684
+      "offset": 6771496,
+      "count": 13587,
+      "bytes": 108704,
+      "scale": 0.000014648884548478652
     },
     "measure/measure-waisttohip-dist-incr": {
-      "offset": 3041436,
-      "count": 9924,
-      "bytes": 138940
+      "offset": 6880200,
+      "count": 13147,
+      "bytes": 105184,
+      "scale": 0.000023224585711233864
     },
     "measure/measure-wrist-circ-decr": {
-      "offset": 3180376,
-      "count": 468,
-      "bytes": 6556
+      "offset": 6985384,
+      "count": 548,
+      "bytes": 4392,
+      "scale": 0.000001129184850611896
     },
     "measure/measure-wrist-circ-incr": {
-      "offset": 3186932,
-      "count": 474,
-      "bytes": 6640
+      "offset": 6989776,
+      "count": 556,
+      "bytes": 4456,
+      "scale": 0.0000026245918149357584
     },
     "mouth/mouth-lowerlip-volume-decr": {
-      "offset": 3193572,
+      "offset": 6994232,
       "count": 72,
-      "bytes": 1012
+      "bytes": 584,
+      "scale": 7.019257179479354e-7
     },
     "mouth/mouth-lowerlip-volume-incr": {
-      "offset": 3194584,
+      "offset": 6994816,
       "count": 187,
-      "bytes": 2622
+      "bytes": 1504,
+      "scale": 0.0000014038514358958709
     },
     "mouth/mouth-scale-horiz-decr": {
-      "offset": 3197206,
-      "count": 710,
-      "bytes": 9944
+      "offset": 6996320,
+      "count": 838,
+      "bytes": 6712,
+      "scale": 0.000001892147587511826
     },
     "mouth/mouth-scale-horiz-incr": {
-      "offset": 3207150,
-      "count": 876,
-      "bytes": 12268
+      "offset": 7003032,
+      "count": 1004,
+      "bytes": 8040,
+      "scale": 0.000001892147587511826
     },
     "neck/neck-double-decr": {
-      "offset": 3219418,
+      "offset": 7011072,
       "count": 160,
-      "bytes": 2244
+      "bytes": 1288,
+      "scale": 0.0000037232581560716575
     },
     "neck/neck-double-incr": {
-      "offset": 3221662,
+      "offset": 7012360,
       "count": 188,
-      "bytes": 2636
+      "bytes": 1512,
+      "scale": 0.00000347911008026368
     },
     "neck/neck-scale-horiz-decr": {
-      "offset": 3224298,
-      "count": 424,
-      "bytes": 5940
+      "offset": 7013872,
+      "count": 544,
+      "bytes": 4360,
+      "scale": 0.0000036317026276436656
     },
     "neck/neck-scale-horiz-incr": {
-      "offset": 3230238,
-      "count": 556,
-      "bytes": 7788
+      "offset": 7018232,
+      "count": 702,
+      "bytes": 5624,
+      "scale": 0.000004211554307687613
     },
     "nose/nose-base-down": {
-      "offset": 3238026,
+      "offset": 7023856,
       "count": 311,
-      "bytes": 4358
+      "bytes": 2496,
+      "scale": 0.0000014954069643238624
     },
     "nose/nose-base-up": {
-      "offset": 3242384,
+      "offset": 7026352,
       "count": 305,
-      "bytes": 4274
+      "bytes": 2448,
+      "scale": 0.000001251258888515885
     },
     "nose/nose-flaring-decr": {
-      "offset": 3246658,
+      "offset": 7028800,
       "count": 158,
-      "bytes": 2216
+      "bytes": 1272,
+      "scale": 9.765923032319102e-7
     },
     "nose/nose-flaring-incr": {
-      "offset": 3248874,
+      "offset": 7030072,
       "count": 138,
-      "bytes": 1936
+      "bytes": 1112,
+      "scale": 0.0000013122959074678792
     },
     "nose/nose-hump-decr": {
-      "offset": 3250810,
+      "offset": 7031184,
       "count": 30,
-      "bytes": 424
+      "bytes": 248,
+      "scale": 8.545182653279214e-7
     },
     "nose/nose-hump-incr": {
-      "offset": 3251234,
+      "offset": 7031432,
       "count": 414,
-      "bytes": 5800
+      "bytes": 3320,
+      "scale": 0.0000013428144169438764
     },
     "nose/nose-scale-horiz-decr": {
-      "offset": 3257034,
+      "offset": 7034752,
       "count": 312,
-      "bytes": 4372
+      "bytes": 2504,
+      "scale": 0.0000014038514358958709
     },
     "nose/nose-scale-horiz-incr": {
-      "offset": 3261406,
+      "offset": 7037256,
       "count": 494,
-      "bytes": 6920
+      "bytes": 3960,
+      "scale": 0.0000010376293221839047
     },
     "nose/nose-scale-vert-decr": {
-      "offset": 3268326,
+      "offset": 7041216,
       "count": 349,
-      "bytes": 4890
+      "bytes": 2800,
+      "scale": 0.000002349925229651784
     },
     "nose/nose-scale-vert-incr": {
-      "offset": 3273216,
+      "offset": 7044016,
       "count": 407,
-      "bytes": 5702
+      "bytes": 3264,
+      "scale": 0.0000016785180211798456
     },
     "pelvis/pelvis-tone-decr": {
-      "offset": 3278918,
-      "count": 221,
-      "bytes": 3098
+      "offset": 7047280,
+      "count": 327,
+      "bytes": 2624,
+      "scale": 0.00001120029297769097
     },
     "pelvis/pelvis-tone-incr": {
-      "offset": 3282016,
-      "count": 488,
-      "bytes": 6836
+      "offset": 7049904,
+      "count": 925,
+      "bytes": 7408,
+      "scale": 0.000007477034821619312
     },
     "stomach/stomach-pregnant-incr": {
-      "offset": 3288852,
-      "count": 350,
-      "bytes": 4904
+      "offset": 7057312,
+      "count": 607,
+      "bytes": 4864,
+      "scale": 0.000028321176793725396
     },
     "stomach/stomach-tone-decr": {
-      "offset": 3293756,
-      "count": 199,
-      "bytes": 2790
+      "offset": 7062176,
+      "count": 437,
+      "bytes": 3504,
+      "scale": 0.000013611255226294748
     },
     "stomach/stomach-tone-incr": {
-      "offset": 3296546,
+      "offset": 7065680,
       "count": 175,
-      "bytes": 2454
+      "bytes": 1408,
+      "scale": 0.0000025940733054597613
     },
     "torso/torso-muscle-pectoral-decr": {
-      "offset": 3299000,
+      "offset": 7067088,
       "count": 470,
-      "bytes": 6584
+      "bytes": 3768,
+      "scale": 0.0000018311105685598315
     },
     "torso/torso-muscle-pectoral-incr": {
-      "offset": 3305584,
-      "count": 472,
-      "bytes": 6612
+      "offset": 7070856,
+      "count": 863,
+      "bytes": 6912,
+      "scale": 0.000012756736960966825
     },
     "torso/torso-scale-horiz-decr": {
-      "offset": 3312196,
-      "count": 5866,
-      "bytes": 82128
+      "offset": 7077768,
+      "count": 7836,
+      "bytes": 62696,
+      "scale": 0.000010315256202887051
     },
     "torso/torso-scale-horiz-incr": {
-      "offset": 3394324,
-      "count": 5526,
-      "bytes": 77368
+      "offset": 7140464,
+      "count": 7196,
+      "bytes": 57576,
+      "scale": 0.000010437330240791041
     },
     "torso/torso-vshape-decr": {
-      "offset": 3471692,
-      "count": 5088,
-      "bytes": 71236
+      "offset": 7198040,
+      "count": 6420,
+      "bytes": 51368,
+      "scale": 0.00000814844203009125
     },
     "torso/torso-vshape-incr": {
-      "offset": 3542928,
-      "count": 5036,
-      "bytes": 70508
+      "offset": 7249408,
+      "count": 6342,
+      "bytes": 50744,
+      "scale": 0.00000814844203009125
     }
   },
   "measurements": [

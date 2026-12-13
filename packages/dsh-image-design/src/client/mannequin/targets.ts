@@ -64,8 +64,12 @@ const v3 = (v: THREE.Vector3): Vec3 => ({ x: v.x, y: v.y, z: v.z })
  * 从骨架量身体尺寸（绑定姿态，姿势无关 —— 骨长是常量）。
  *
  * @param boneAt 取骨的世界位置（模型空间）
+ * @param opts.soleY 绑定姿态下渲染顶点的最低点（米）；缺省退化为骨位估算
  */
-export function computeBodyMetrics(boneAt: (name: string) => THREE.Vector3): BodyMetrics {
+export function computeBodyMetrics(
+  boneAt: (name: string) => THREE.Vector3,
+  opts: { soleY?: number } = {},
+): BodyMetrics {
   const hips = boneAt(BONE.hips)
   const shL = boneAt(BONE.armL)
   const shR = boneAt(BONE.armR)
@@ -81,7 +85,10 @@ export function computeBodyMetrics(boneAt: (name: string) => THREE.Vector3): Bod
   const ankR = boneAt(BONE.footR)
   const toeL = boneAt(BONE.toeL)
   const toeR = boneAt(BONE.toeR)
-  const groundY = Math.min(toeL.y, toeR.y) - SOLE_DROP
+  // 地面高度：优先用**实测脚底**（绑定姿态下渲染顶点的最低点）。骨位估算法
+  // （toe − SOLE_DROP）依赖「足部参考骨在脚底上方 3.5cm」这个旧资产的巧合：换官方
+  // 骨架后参考点变了，体型 morph 后脚底也会变，只有实测才是唯一事实源（issue 010）。
+  const groundY = opts.soleY ?? (Math.min(toeL.y, toeR.y) - SOLE_DROP)
   const dist = (a: THREE.Vector3, b: THREE.Vector3) => a.distanceTo(b)
   return {
     groundY,
@@ -193,10 +200,13 @@ function stand(m: BodyMetrics): PoseTargets {
     effectors: {
       ...standFeet(m),
       // 垂手（解剖声明式，2026-11-23）：上臂近乎垂直（前后倾 2°、外展 7°），
+      // ⚠ 外展 7° → **9°**（2026-12-12 重标）：腿走解剖 IK 之后大腿绕自身轴拧到
+      // 「膝是纯铰链」为止，大腿外侧面因此外移约 1cm，7° 时拇指陷进大腿 9.8mm
+      //（8° 反而 10.6mm，肘位随 pole 变）；9° 起 ≤ 8mm。真人垂手外展 5~10°，不违和。
       // 前臂垂下略前（6°），手落在髋高腿侧。旧路径靠 pole 提示猜肘位 ⇒ 上臂
       // 外展 26°（实测）= 手臂贴着身体却向外张着，不是垂手。
-      handL: declareArm(m, 'L', 2, { x: 0, y: -0.995, z: 0.1 }, 7),
-      handR: declareArm(m, 'R', 2, { x: 0, y: -0.995, z: 0.1 }, 7),
+      handL: declareArm(m, 'L', 2, { x: 0, y: -0.995, z: 0.1 }, 9),
+      handR: declareArm(m, 'R', 2, { x: 0, y: -0.995, z: 0.1 }, 9),
     },
   }
 }
@@ -223,8 +233,8 @@ function walk(m: BodyMetrics): PoseTargets {
       footR: { pos: { x: -m.hipHalf, y: m.groundY + m.ankleHeight + 0.13, z: -legLen * 0.26 }, pitchDeg: 29 },
       // 走臂（解剖声明式）：上臂近乎垂直、前后倾 ±8°，前臂垂下随摆 ±8°。
       // 旧路径实测外展 28°（鸡翅膀同源）。
-      handL: declareArm(m, 'L', -8, { x: 0, y: -0.99, z: -0.14 }, 7),
-      handR: declareArm(m, 'R', 8, { x: 0, y: -0.99, z: 0.14 }, 7),
+      handL: declareArm(m, 'L', -8, { x: 0, y: -0.99, z: -0.14 }, 14),
+      handR: declareArm(m, 'R', 8, { x: 0, y: -0.99, z: 0.14 }, 14),
     },
   }
 }
@@ -367,13 +377,21 @@ function kneel(m: BodyMetrics): PoseTargets {
   return {
     root: { x: 0, y: hipsY, z: 0 },
     effectors: {
-      footL: { pos: { x: m.hipHalf, y: m.groundY + 0.131, z: fwd - m.shinLen }, pitchDeg: 52 },
-      footR: { pos: { x: -m.hipHalf, y: m.groundY + 0.131, z: fwd - m.shinLen }, pitchDeg: 52 },
+      // 足部朝向意图（2026-12-13）：正坐时脚背贴地 —— 脚尖朝后、足底朝上，踝在
+      // 「足厚的一半」高度。旧写法（pitchDeg 52 + 踝高 0.131）解出来的足是水平朝后、
+      // 足底朝上，但踝被抬到 13.1cm ⇒ **脚悬空 8.2cm**（实测足最低点 +82.2mm）。
+      // 足底朝上 ⇒ 膝不跟随足（见 solver 的 soleDown 判据），膝盖仍朝前 ✓。
+      // 踝高 0.080：足最低点落在地面 ±1mm（再低就压进地里，靠地面抬升积分器的
+      // 4mm 死区兜不住「脚不陷进地里 ≥ −2mm」的门禁）。
+      footL: { pos: { x: m.hipHalf, y: m.groundY + 0.080, z: fwd - m.shinLen }, forward: { x: 0, y: 0, z: -1 }, normal: { x: 0, y: 1, z: 0 } },
+      footR: { pos: { x: -m.hipHalf, y: m.groundY + 0.080, z: fwd - m.shinLen }, forward: { x: 0, y: 0, z: -1 }, normal: { x: 0, y: 1, z: 0 } },
       // 掌向/指尖方向同样由体段推导（见 sit 的说明）：指尖顺大腿坡度朝膝，
       // 掌心朝大腿面 → 手贴着腿面躺下（2026-11-19 实测：写死世界掌向会让指尖
       // 扎进腿面 22mm，改成体段推导后贴合误差 -2.4mm ✓）
-      handL: { anchor: { part: 'leftThigh', t: 0.42, radialDeg: 8, gapM: 0.002 } },
-      handR: { anchor: { part: 'rightThigh', t: 0.42, radialDeg: 8, gapM: 0.002 } },
+      // ⚠ 径向 8° → **15°**（2026-12-13 重标）：脚放下之后身体整体低了一截，
+      // 8° 时前臂穿深 26.5mm（门禁 23mm），15° 起达标。
+      handL: { anchor: { part: 'leftThigh', t: 0.42, radialDeg: 15, gapM: 0.002 } },
+      handR: { anchor: { part: 'rightThigh', t: 0.42, radialDeg: 15, gapM: 0.002 } },
     },
     head: { x: 0, y: hipsY + m.torsoLen * 0.95, z: m.torsoLen * 0.29 },
   }

@@ -15,8 +15,9 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { POSES, poseJoints } from '../src/client/mannequin/poses.ts'
 import { applyRigPose, type RigBinding } from '../src/client/mannequin/rig.ts'
-import { loadRigFixture } from './helpers/rig-fixture.ts'
+import { loadRigFixture , snapshotPoseFor } from './helpers/rig-fixture.ts'
 import { accumulateCorrective, bakeCorrective, ELBOW_CORRECTIVE_SPECS, KNEE_CORRECTIVE_SPECS, type CorrectiveInput } from '../src/client/mannequin/corrective.ts'
+import { foreArmBones, shinBones, thighBones, upperArmBones } from '../src/client/mannequin/body.ts'
 
 const fixture = loadRigFixture()
 const binding = { bones: fixture.bones, zSign: fixture.zSign } as unknown as RigBinding
@@ -32,7 +33,8 @@ function bandVerts(centerBone: string, bones: string[], axisBone: string, lo: nu
   const axis = fixture.byName.get(axisBone)!.getWorldPosition(new THREE.Vector3()).sub(c).normalize()
   const out: number[] = []
   const { position, skinIndex, skinWeight, boneList } = fixture
-  for (let i = 0; i < position.count; i++) {
+  // 只看渲染顶点（helper / joint 立方体没有面，量半径没有意义）
+  for (let i = 0; i < fixture.bodyVertexCount; i++) {
     let bw = 0, bj = 0
     for (let k = 0; k < 4; k++) {
       const w = skinWeight.getComponent(i, k)
@@ -102,6 +104,7 @@ const corrInput: CorrectiveInput = {
     applyRigPose(binding, joints)
     fixture.root.updateMatrixWorld(true)
   },
+  snapshotPose: snapshotPoseFor(fixture),
 }
 const corrective = bakeCorrective(corrInput, [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS])
 
@@ -122,7 +125,9 @@ function skinAllCorrected(joints: ReturnType<typeof poseJoints>): Float32Array {
 describe('关节不塌陷（膝盖压扁门禁）', () => {
   const KNEE_L = {
     center: 'mixamorigLeftLeg',
-    bones: ['mixamorigLeftUpLeg', 'mixamorigLeftLeg'],
+    // 官方权重下膝邻域的主导骨含扭转骨（UpLegTwist / LegTwist），只写两根主骨会
+    // 把样本集滤空（实测 0 个顶点 → 门禁悄悄失效）。
+    bones: [...thighBones('Left'), ...shinBones('Left')],
     axis: 'mixamorigLeftUpLeg',
   }
   // 取「膝上方 2–10cm」这一段（膝盖本体），而不是紧贴关节缝的 2cm：
@@ -171,7 +176,8 @@ describe('关节不塌陷（膝盖压扁门禁）', () => {
 describe('关节不塌陷（肘部压扁门禁，009 实机「叉腰关节压扁」）', () => {
   const ELBOW_L = {
     center: 'mixamorigLeftForeArm',
-    bones: ['mixamorigLeftArm', 'mixamorigLeftForeArm'],
+    // 同膝：肘邻域的主导骨含扭转骨（ArmTwist / ForeArmTwist）。
+    bones: [...upperArmBones('Left'), ...foreArmBones('Left')],
     axis: 'mixamorigLeftArm',
   }
   // 与膝同款：取「肘上方 2–10cm」一段（上臂侧，沿臂轴正向；符号教训见膝环注）

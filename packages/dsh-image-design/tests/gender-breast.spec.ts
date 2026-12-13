@@ -33,7 +33,7 @@ describe('性别与胸型', () => {
       const p = line.trim().split(/\s+/)
       pts.push(Number(p[1]), Number(p[2]), Number(p[3]))
     }
-    base = new Float32Array(pts.slice(0, 13380 * 3))
+    base = new Float32Array(pts)
   })
 
   const ringOf = (name: string): number[] => {
@@ -45,7 +45,7 @@ describe('性别与胸型', () => {
   /** 乳房峰点 z（分米坐标里 z 向前为正；越大越前突）。 */
   const bustProjection = (coord: Float32Array): number => {
     let max = -Infinity
-    for (let i = 0; i < 13380; i++) {
+    for (let i = 0; i < 13380; i++) {  // 只扫 body 组：关节立方体也在胸腔高度，不能混进峰点
       const x = coord[i * 3]
       const y = coord[i * 3 + 1]
       if (y > 3.2 && y < 4.5 && Math.abs(x) > 0.5 && Math.abs(x) < 1.5) {
@@ -125,21 +125,26 @@ describe('性别与胸型', () => {
   })
 
   it('droop 方向：负=上提（乳房 y 更高），正=下垂（2026-11-17 审计：原实现两侧映射写反）', () => {
-    // 乳房区域（y 3.2..4.5dm、|x| 0.5..1.5dm）平均高度：上提 > 下垂
+    // 量的顶点集 = **droop morph 自己动的那些顶点**（trans-up ∪ trans-down）。
+    // 早先按固定坐标窗（y 3.2..4.5dm、|x| 0.5..1.5dm）取区域均值，macrodetails 全族
+    // 进来后体形基会改身高与躯干位置，固定窗会框到别的部位上 —— 判据必须跟着
+    // 「谁被这个 morph 动过」走，而不是跟着绝对坐标走。
+    const up = assets.data.get('breast/breast-trans-up')
+    const down = assets.data.get('breast/breast-trans-down')
+    expect(up, '缺 breast-trans-up').toBeDefined()
+    expect(down, '缺 breast-trans-down').toBeDefined()
+    const idx = new Set<number>()
+    for (const i of up!.indices) idx.add(i)
+    for (const i of down!.indices) idx.add(i)
     const breastY = (c: Float32Array): number => {
       let s = 0
-      let n = 0
-      for (let i = 0; i < 13380; i++) {
-        const x = c[i * 3]
-        const y = c[i * 3 + 1]
-        if (y > 3.2 && y < 4.5 && Math.abs(x) > 0.5 && Math.abs(x) < 1.5) { s += y; n++ }
-      }
-      return s / n
+      for (const i of idx) s += c[i * 3 + 1]
+      return s / idx.size
     }
     const lifted = shape({ gender: 1, droop: -1 }).coord
     const sagged = shape({ gender: 1, droop: 1 }).coord
     expect(breastY(lifted)).toBeGreaterThan(breastY(sagged))
-    // 方向差要有量级（trans-up 峰值位移 0.178dm，区域均值差实测 ≈0.11dm），不能是数值噪音
+    // 方向差要有量级（trans-up 峰值位移 0.178dm），不能是数值噪音
     expect(breastY(lifted) - breastY(sagged)).toBeGreaterThan(0.05)
   })
 

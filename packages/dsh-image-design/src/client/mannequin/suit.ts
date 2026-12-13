@@ -25,7 +25,7 @@
 // 拦截；壳覆盖后图像内容是「穿无袖运动上衣 + 骑行短裤的 CG 人偶」，可正常过审。
 
 import * as THREE from 'three'
-import { BONE } from './body.ts'
+import { BONE, thighBones } from './body.ts'
 
 /** 紧身衣布料色（深炭灰，刻意非肤色）。 */
 export const SUIT_COLOR = 0x2f3338
@@ -57,12 +57,23 @@ const HEM_FADE_ABOVE = 0.02
 const NECKLINE_BELOW = 0.025
 const NECKLINE_ABOVE = 0.005
 
-/** factor=1 的覆盖骨（躯干链 + 锁骨；锁骨不盖会在肩顶留洞）。 */
+/**
+ * factor=1 的覆盖骨（躯干链 + 锁骨 / 肩胛 / 骨盆；锁骨不盖会在肩顶留洞）。
+ *
+ * 官方权重下骨盆两侧（pelvis.L/R）与肩胛区（scapula.L/R）的顶点主导骨是这两组骨，
+ * 漏掉会在敏感带（裆底到锁骨下缘）里留洞 —— 紧身衣的遮挡作用就没了。颈 3 段也收进来：
+ * 领口线以上的部分由领口衰减整体淡出，不会往上爬。
+ */
 const FULL_WEIGHT_BONES: ReadonlySet<string> = new Set([
   BONE.hips, BONE.spine, BONE.spine1, BONE.spine2, BONE.spine3,
-  BONE.clavicleL, BONE.clavicleR,
+  BONE.neck, BONE.neck1, BONE.neck2,
+  BONE.clavicleL, BONE.clavicleR, BONE.scapulaL, BONE.scapulaR,
+  BONE.pelvisL, BONE.pelvisR,
 ])
-const UP_LEG_BONES: ReadonlySet<string> = new Set([BONE.upLegL, BONE.upLegR])
+/** 裤摆覆盖骨（大腿近端 + 扭转骨：官方权重下大腿中下段的主导骨是扭转骨）。 */
+const UP_LEG_BONES: ReadonlySet<string> = new Set([
+  ...thighBones('Left'), ...thighBones('Right'),
+])
 
 /** 素体输入：绑定姿态下的身体几何与骨架顺序。 */
 export interface SuitParams {

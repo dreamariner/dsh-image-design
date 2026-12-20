@@ -200,7 +200,7 @@ src/client/mannequin/viewer.ts 素体视口（GLB 加载、骨架绑定、轨道
 src/client/generated/mannequin-glb.ts 素体资产内联生成物（由 assets/xbot.glb 生成，勿手改）
 src/client/api.ts    Remote 信封解包（{ok,value} → 裸值，!ok 抛错）
 src/client/state.ts  极小 observable store + useSyncExternalStore
-src/client/panel-css.ts  样式注入器（idi- 自有类 + duc- 复制件按依赖序拼接）
+src/client/panel-css.ts  样式注入器（idi- 自有类 + img- 复制件按依赖序拼接）
 src/client/ui/       dsh-ui-cell 复制件（源码归本插件，升级用 add --force 重新复制）
 cordis.patch.yml    自挂载 bundle patch
 locale/*.json       展示元数据（meta.title / meta.description）

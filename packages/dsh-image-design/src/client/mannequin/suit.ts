@@ -297,11 +297,21 @@ export function applySuitDeform(
     const bi = build.bodyIndexMap[i] * 3
     const o = i * 3
     const off = build.offsets[i]
-    suitPos[o] = bodyPos[bi] + bodyNor[bi] * off + tangent[o]
-    suitPos[o + 1] = bodyPos[bi + 1] + bodyNor[bi + 1] * off + tangent[o + 1]
-    suitPos[o + 2] = bodyPos[bi + 2] + bodyNor[bi + 2] * off + tangent[o + 2]
-    suitNor[o] = bodyNor[bi]
-    suitNor[o + 1] = bodyNor[bi + 1]
-    suitNor[o + 2] = bodyNor[bi + 2]
+    const nx = bodyNor[bi]!
+    const ny = bodyNor[bi + 1]!
+    const nz = bodyNor[bi + 2]!
+    // 边界平滑位移是 bind 姿态下相对原始法线算的切向量；morph / 骨架重绑后法线
+    // 会变，直接相加可能带出法向分量把壳推进身体（实机肩背出现皮肤穿出衣壳）。
+    // 每次重建都重新投影到当前法线的切平面，保证壳顶点始终高出身体至少 off。
+    const tx = tangent[o]!
+    const ty = tangent[o + 1]!
+    const tz = tangent[o + 2]!
+    const tn = tx * nx + ty * ny + tz * nz
+    suitPos[o] = bodyPos[bi] + nx * off + (tx - nx * tn)
+    suitPos[o + 1] = bodyPos[bi + 1] + ny * off + (ty - ny * tn)
+    suitPos[o + 2] = bodyPos[bi + 2] + nz * off + (tz - nz * tn)
+    suitNor[o] = nx
+    suitNor[o + 1] = ny
+    suitNor[o + 2] = nz
   }
 }

@@ -282,6 +282,18 @@ export function runFuzzCase(
   const solver = new PoseSolver(host, { groundY: metrics.groundY })
   solver.setTargets(targets)
   const { joints, settled } = solver.settle()
+  return auditSolvedPose(fx, metrics, id, targets, joints, settled)
+}
+
+/** 对一份已解出的关节表做真网格全身审计（fuzz 门禁用）。 */
+export function auditSolvedPose(
+  fx: RigFixture,
+  metrics: BodyMetrics,
+  id: string,
+  targets: PoseTargets,
+  joints: JointRotations,
+  settled: boolean,
+): FuzzResult {
   // 手臂 vs 躯干/腿（现有门禁同款）
   const armPen = poseContactJoints(fx, joints)
   // 下肢 vs 躯干与**对侧**大腿（拖脚进身体 / 交叉腿的组合空间）。

@@ -126,6 +126,12 @@ export const ANATOMY_LIMITS: Record<string, JointAnatomy> = {
   // 背屈 45 / 跖屈 60（沿用 solver JOINT_LIMITS）、内外翻 ±20、内外旋 ±30
   ankleL: { swing: { posZ: 20, negZ: 60, posX: 20, negX: 20 }, twist: [-30, 30] },
   ankleR: { swing: { posZ: 20, negZ: 60, posX: 20, negX: 20 }, twist: [-30, 30] },
+  // ── 趾（MTP）──
+  // 量程原先硬编码在 solver 的 TOE_JOINT（背屈 60° / 跖屈 20°），011 M1 并进本表：
+  // 关节表 x 正 = 趾相对足底下扣（跖屈），背屈取负。趾骨方向约 +z，绕 +x 正转把趾尖
+  // 往 −y 带，所以跖屈是屈曲侧（20°），背屈是反半球（60°）。趾是铰链，没有 twist。
+  toesL: { twist: [0, 0], hinge: { dir: new THREE.Vector3(0, -1, 0), maxDeg: 20, antiMaxDeg: 60 } },
+  toesR: { twist: [0, 0], hinge: { dir: new THREE.Vector3(0, -1, 0), maxDeg: 20, antiMaxDeg: 60 } },
 }
 
 /**
@@ -160,7 +166,7 @@ export function decomposeSwingTwist(
 }
 
 /** 方向依赖的最大摆角（度）：四方向线性插值（对角 = 邻边均值）。 */
-function maxSwingForDir(cone: SwingCone, dir: THREE.Vector3): number {
+export function maxSwingForDir(cone: SwingCone, dir: THREE.Vector3): number {
   // dir 在 bind 局部系：取 (x, z) 平面的方向角，四象限插值
   const len = Math.hypot(dir.x, dir.z)
   if (len < 1e-6) return Math.min(cone.posZ, cone.negZ, cone.posX, cone.negX)

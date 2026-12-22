@@ -13,8 +13,8 @@ export const JOINT_NAMES = [
   'pelvis', 'spine', 'chest', 'neck', 'head',
   'clavicleL', 'shoulderL', 'elbowL', 'wristL',
   'clavicleR', 'shoulderR', 'elbowR', 'wristR',
-  'hipL', 'kneeL', 'ankleL',
-  'hipR', 'kneeR', 'ankleR',
+  'hipL', 'kneeL', 'ankleL', 'toesL',
+  'hipR', 'kneeR', 'ankleR', 'toesR',
 ] as const
 
 export type JointName = (typeof JOINT_NAMES)[number]

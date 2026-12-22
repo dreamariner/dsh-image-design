@@ -11,7 +11,7 @@
 //        d. 根位修正：平衡投影（质心落回支撑多边形）+ 全身接触（体段陷进地面 / 外部盒
 //           就把根顶出来）；
 //        e. 落定判据（`updateSettled`）：关节变化量 + 根位是否还在动。
-//   ③ 表现层 —— 输出仍是 `JointRotations`（16 关节欧拉表），与既有姿势表同构，
+//   ③ 表现层 —— 输出仍是 `JointRotations`（21 关节欧拉表），与既有姿势表同构，
 //      所以 viewer / ref.json / 现有门禁测试都不用改。
 //
 // **粒子层已于 2026-12-11 删除**（本文件里 `particles` 只剩「末端状态」的意义：目标 +
@@ -42,6 +42,7 @@ import {
   type HandFrame, type TwoBoneSolution,
 } from './ik.ts'
 import type { EllipsoidSegment } from './contact.ts'
+import type { ArmDepth, ArmGap, MeshSelfContact, SelfContactAnchors } from './selfcontact.ts'
 import type { BodyCloud } from './sphere-cloud.ts'
 import { ANATOMY_LIMITS, clampJointAnatomy, jointComfort, type JointAnatomy } from './anatomy.ts'
 import {
@@ -236,6 +237,18 @@ export interface SolverHost {
    * 拖拽根本跟不动。
    */
   applyPose(joints: JointRotations, root: Vec3, verts: number[], extras?: PoseExtras): Float32Array
+  /**
+   * **试摆**：按给定姿势蒙皮一批顶点，用完把骨位逐位还原（不留痕迹）。
+   *
+   * 肘位解析器按网格给候选打分时要在求解中途试摆别的肘位。试摆不能改动宿主状态：
+   * 后面的腿链读的是实时骨位，试摆留下的「半新半旧」姿势会让整条求解路径的行为
+   * 变样（实测 100 组 fuzz：落定 100 → 98、硬接触变差）。宿主给不出就不做网格打分。
+   */
+  trialPose?(
+    joints: JointRotations, root: Vec3, verts: number[], extras?: PoseExtras,
+    /** 骨架停在试摆姿势的这段时间里执行（读候选骨位、重解 IK）；返回后骨位才还原。 */
+    during?: () => void,
+  ): Float32Array
   /** 全身落地点候选顶点（issue 010 Phase 3c；未知返回空数组）。 */
   groundVerts(): number[]
   /** 体型决定的质量属性（issue 010 Phase 3a；未知返回 null ⇒ 用标准成年人的默认量）。 */
@@ -257,6 +270,12 @@ export interface SolverHost {
    * 粗肢体互相压」。宿主没给就返回空数组（退化为只有轴点口径）。
    */
   legProbes(side: 'Left' | 'Right'): number[]
+  /**
+   * 一只脚的**趾**顶点（由趾骨主导）。趾关节的接触判据量的是「趾放平时这些顶点的最低点」
+   * （见 `toesInContact`）。
+   * 宿主给不出就不做趾关节（趾跟着脚走）。
+   */
+  toeProbes?(id: 'footL' | 'footR'): number[]
   /**
    * 末端的**整块体积顶点**（手 = 全部手指/手掌顶点）。
    *
@@ -304,6 +323,13 @@ export interface SolverHost {
    * 碰撞云里没有手臂段，链净空必须自己减半径（issue 010 Phase 3b 余项②）。
    */
   armRadiusAt(side: 'Left' | 'Right', seg: 'upper' | 'fore', tFrac: number): number
+  /** 绑定姿态顶点位置（模型空间；引擎适配层做贴体碰撞球用；宿主给不出返回 null）。 */
+  bindVertexAt?(i: number): { x: number; y: number; z: number } | null
+  /**
+   * 网格级自碰撞窄相（issue 010 Phase 3 前置；可选）。给不出（返回 null）时求解器
+   * 退回纯代理口径，行为不变。
+   */
+  selfContact?(): MeshSelfContact | null
 }
 
 export interface SolverConfig {
@@ -331,6 +357,42 @@ export interface SolverConfig {
    * 关掉只用于门禁对拍（证明它确实在起作用）。
    */
   armContact: boolean
+  /**
+   * 网格级自碰撞窄相（issue 010 Phase 3 前置）。宿主给不出 `selfContact()` 时本项无效。
+   * 关掉只用于门禁对拍（证明它确实在起作用）。
+   */
+  meshContact: boolean
+  /**
+   * 锚定手的肘位让位（issue 010 Phase 3）：按**实际**网格读数搜索偏角（见
+   * `updateAnchoredRelief`）。默认开；关掉只用于门禁对拍。宿主给不出窄相时本项无效。
+   */
+  meshAnchored: boolean
+  /**
+   * 躯干让位（issue 010 Phase 3）：手臂链穿进躯干 / 头时，按**网格**口径评估脊柱侧弯 /
+   * 扭转的让位候选。默认开（宿主给不出 `trialPose()` 时无效）。
+   */
+  trunkYield: boolean
+  /**
+   * 锚定手的外推（issue 010 Phase 3）：手 / 前臂按真网格读数仍陷在体段里时，把锚定手的
+   * 目标沿穿模点的外推方向顶出去（见 `updateAnchorPush`）。默认开；关掉只用于门禁对拍。
+   */
+  anchorPush: boolean
+  /**
+   * 趾关节（MTP，issue 010 Phase 2）：脚跟抬起而前脚掌还在支撑面上时，趾留在面上。
+   * 默认开；关掉只用于门禁对拍。宿主给不出 `toeProbes()` 时本项无效（趾跟着脚走）。
+   */
+  toeJoint: boolean
+  /**
+   * 静态力矩上限（issue 010 Phase 3 余项）：肢体**悬空**时，维持它需要的力矩（远端体段链
+   * 质量 × g × 水平力臂）超过这个体型的力矩上限，就把整条肢体绕近端关节朝下转到刚好撑得住
+   * 的角度（见 `applyStrengthLimit`）。默认关；关掉时行为与旧版逐位一致。
+   */
+  strengthLimit: boolean
+  /**
+   * 支撑面可用的摩擦系数（issue 010 Phase 3 余项「摩擦」）：`debugFriction()` 拿它判
+   * 「这个姿势撑不撑得住」。只用于读数，不改姿势。缺省 0.6（鞋底对干燥地面约 0.5~0.8）。
+   */
+  friction: number
 }
 
 /**
@@ -350,6 +412,20 @@ function chainOffset(binding: RigBinding, from: JointName, to: JointName): THREE
   return b.clone().sub(a)
 }
 
+/** 支撑面摩擦读数（`debugFriction()`）。 */
+export interface FrictionReading {
+  /** 各支撑点所在支撑面的倾角（度）与外法向（平地 = 0）。 */
+  surfaces: Array<{ tiltDeg: number; normal: THREE.Vector3 }>
+  /** 需要的摩擦系数：单一支撑面 = tan(倾角)；多面时取最陡那个（保守上界）。 */
+  mu: number
+  /** 各支撑点不在同一面上：真值在 0 与 `mu` 之间。 */
+  mixed: boolean
+  /** 假定可用的摩擦系数（`cfg.friction`）。 */
+  muLimit: number
+  /** `mu ≤ muLimit`：这个姿势在给定摩擦下撑得住。 */
+  feasible: boolean
+}
+
 export const DEFAULT_SOLVER_CONFIG: SolverConfig = {
   gravity: 9.81,
   dt: 1 / 120,
@@ -364,6 +440,13 @@ export const DEFAULT_SOLVER_CONFIG: SolverConfig = {
   groundY: 0,
   anatomicalIk: 'all',
   armContact: true,
+  meshContact: true,
+  meshAnchored: true,
+  trunkYield: true,
+  anchorPush: true,
+  toeJoint: true,
+  strengthLimit: false,
+  friction: 0.6,
 }
 
 /**
@@ -402,6 +485,190 @@ const CHAIN_PROJECT = { enterM: -0.006, releaseM: 0.02 } as const
  * （< `enterM`），净空到 `releaseM` 才允许衰减（释放带放宽到 +2cm，否则贴着身体的
  * 位置会形成极限环，见 CHAIN_PROJECT 的实测记录）。
  */
+/** 网格链节投影的参数（米 / 子步）。 */
+const MESH_CHAIN = {
+  /** 链的网格穿深超过它、而代理说没穿时，由网格接管推手目标。 */
+  enterM: 0.006,
+  /** 推完链的网格穿深比推之前差这么多就退回。 */
+  worseM: 0.005,
+  /**
+   * 退回之后多少个子步内不再用网格信号；每被退回一次翻倍，封顶到子步预算
+   *（= 这一次求解里这只手不再用网格链节投影）。实测第一版固定 40 子步：推、退每
+   * 43 个子步一轮，23 例永不落定（落定 77/100）。
+   */
+  blockSubsteps: 40,
+  /** 推完之后连续几个子步复查（目标偏移要过一个子步才反映到链上）。 */
+  recheckSubsteps: 2,
+  /** 再推一次的前提：链的网格穿深比上一次推的时候至少变小这么多（改善即收）。 */
+  improveM: 0.001,
+  /** 试探收回的步长（米）。 */
+  trialPullM: 0.001,
+  /** 每隔几个子步量一次（两侧错开）。 */
+  everySubsteps: 3,
+} as const
+/** 网格手接触的链否决参数（米 / 子步）。 */
+const MESH_HAND = {
+  /** 推手之后链的网格穿深比推之前差这么多就退回。 */
+  chainWorseM: 0.005,
+  /** 退回之后多少个子步内不再用网格信号（防「推—退」来回摆）。 */
+  blockSubsteps: 40,
+} as const
+/**
+ * 锚定手肘位让位的参数（米 / 弧度 / 次）。目标值与躯干让位同一口径：
+ * max(链穿深, 手穿深 − `handTolM`)，按**实际**网格读数爬山（见 `updateAnchoredRelief`）。
+ */
+const ANCHOR_RELIEF = {
+  /** 实际目标值超过它才动肘。 */
+  enterM: 0.006,
+  /** 探一步之后要领先这么多才留下（防抖）。 */
+  betterM: 0.003,
+  /** 探完之后的实际值比见过的最好值差这么多，就重新探（姿势因躯干让位等变了）。 */
+  worseM: 0.003,
+  /** 一次探多少（弧度）；也是单子步的限速。 */
+  stepRad: (20 * Math.PI) / 180,
+  /** 偏角总量上限（弧度）。 */
+  maxRad: (100 * Math.PI) / 180,
+  /** 一轮搜索探的偏角（相对基线，度）：由近及远、正负交替。 */
+  sweepDeg: [20, -20, 40, -40, 60, -60, 80, -80],
+  /** 最多探几轮（第一轮没解决、姿势又变了，再给一轮）。 */
+  maxRounds: 2,
+  /** 前几个子步不探（根位 / 躯干还在大幅过渡）。 */
+  warmup: 8,
+  /**
+   * **手**穿深容差（米）：锚点按解析代理量表面，审计按真网格量，两者差 5~12mm ——
+   * 手「贴在锚点体段上」在网格口径上会读成几毫米到十几毫米的穿深。超过它才算真穿
+   * （手扎进别的体段）。
+   */
+  handTolM: 0.006,
+  /**
+   * 手的陷深在比较里的权重：比较用 `主项 + handWeight × 手穿深`，主项仍是
+   * max(链穿深, 手穿深 − 容差)。权重小 ⇒ 链穿深主导；同分时候选里手陷得浅的胜出
+   * （实测 36 组 case-18：链 4.2 → 0.0mm、手 1.6 → 11.0mm，主项只差 0.8mm，不加
+   * 这一项就选了个手陷得更深的）。
+   */
+  handWeight: 0.5,
+} as const
+
+/** 锚定手肘位让位的搜索状态（每侧一份）。 */
+interface AnchorReliefState {
+  phase: 'idle' | 'move' | 'judge' | 'settle' | 'done'
+  /** 还没探过的偏角（绝对值，由近及远、正负交替）。 */
+  queue: number[]
+  /** 基线偏角与基线目标值。 */
+  from: number
+  base: number
+  /** 探到的最好偏角与它的目标值。 */
+  bestAng: number
+  bestScore: number
+  /** 落定在最好偏角之后的对照值（姿势因躯干让位等变了就再探一轮）。 */
+  best: number
+  /** 探过几轮（预算）。 */
+  rounds: number
+  /** 搜索期间冻结的基准 pole（`chooseArmPole` 换候选会让「同一个偏角」解出另一个姿势）。 */
+  pole: THREE.Vector3 | null
+}
+
+function freshAnchorRelief(): AnchorReliefState {
+  return {
+    phase: 'idle', queue: [], from: 0, base: 0, bestAng: 0, bestScore: 0, best: Infinity, rounds: 0, pole: null,
+  }
+}
+
+/**
+ * 锚定手外推的参数（米 / 子步；见 `updateAnchorPush`）。
+ *
+ * 锚点按解析代理（椭圆柱云）定位，审计按真网格量：手「贴在锚点体段上」在网格口径上会
+ * 读成 5~12mm 的穿深（实测 100 组 case-22 手 10.3mm、case-52 手 12.8mm，都穿在指尖）。
+ * 前臂还会另外穿过别处（case-70 靠腕处陷躯干 19.4mm、case-19 前臂中段 29.5mm）。所以
+ * 锚定目标也要按真网格读数往外顶：沿**穿模点的外推方向**（体段轴心 → 顶点），不是锚点
+ * 径向（实测 case-19 沿锚点径向抬 30mm 只从 29.5 降到 26.2mm，两个方向夹角大）。
+ */
+const ANCHOR_PUSH = {
+  /** 间隙小于 −`enterM` 才推（贴面时网格读数有几个毫米的负值属正常）。 */
+  enterM: 0.004,
+  /** 推的目标：把间隙拉到 −`targetM`（留一点贴面，不追求 0）。 */
+  targetM: 0.001,
+  /** 间隙大于 `releaseM` 才把偏移往回收（施密特触发，中间不动 ⇒ 不抖）。 */
+  releaseM: 0.006,
+  /** 单子步最多推多少。 */
+  maxStepM: 0.004,
+  /** 单子步最多收多少。 */
+  maxReleaseM: 0.001,
+  /** 推的增益（< 1：目标挪 1mm，间隙改善不到 1mm）。 */
+  gain: 0.7,
+  /** 小于它的推不动（噪声量级）。 */
+  minStepM: 0.0005,
+  /** 偏移总量上限。 */
+  maxM: 0.05,
+  /** 前几个子步不推（根位 / 躯干还在大幅过渡）。 */
+  warmup: 8,
+} as const
+
+/**
+ * 趾关节（MTP）的量程与接触判据（弧度 / 米；见 `solveIk` 里的趾关节段）。
+ *
+ * 脚跟抬起而前脚掌还在支撑面上时，趾留在面上（MTP 背屈）；脚掌本来就贴地（踝按
+ * 「脚掌贴地」规则解）或趾不在面上（摆动腿）时，趾跟着脚走。
+ */
+const TOE_HINGE = ANATOMY_LIMITS.toesL!.hinge!
+const TOE_JOINT = {
+  /** 背屈上限（趾相对足背上翘；解剖表里是铰链的反半球量程）。 */
+  dorsiMaxRad: (TOE_HINGE.antiMaxDeg * Math.PI) / 180,
+  /** 跖屈上限（趾相对足底下扣；解剖表里是铰链的屈曲侧量程）。 */
+  plantarMaxRad: (TOE_HINGE.maxDeg * Math.PI) / 180,
+  /** 趾放平时（跟着足骨走）的最低点离支撑面不超过这么多才算「趾在面上」。 */
+  contactM: 0.015,
+  /**
+   * 已经在面上之后，放回要等这个最低点离面超过这么多（施密特滞回）。
+   *
+   * 判据**不能**读当前姿势的趾顶点：趾一背屈趾尖就抬起来，抬起来又判成「不在面上」，
+   * 下一子步放平又贴回地面，趾角每子步翻一次永不落定（2026-12-15 实测：walk 片段
+   * 第 161 帧 `toesR` 每子步跳 60°）。判据读的是「趾放平时」的最低点，只取决于足骨
+   * 的位姿，与趾角无关。
+   */
+  releaseM: 0.021,
+} as const
+
+/**
+ * 躯干让位的参数（米 / 弧度 / 子步）。
+ *
+ * v2（代理口径）撤回的教训：让位能挣到的净空只有几毫米，而代理与真网格有 ±8mm 的方向性
+ * 偏差，「代理说变好、网格说变差」是必然的。v3 的候选评估整条链都走真网格（`trialPose`
+ * 把候选脊柱摆上去 → 刷新目标面 → 两侧手臂按锁骨节律与当前肘位重解 → `armDepth`）。
+ */
+const TRUNK_YIELD = {
+  /** 网格目标值超过它才评估候选（米）。 */
+  enterM: 0.006,
+  /** 候选要比当前领先这么多才采纳（防抖）。 */
+  betterM: 0.003,
+  /** 让位之后**实际**姿势的真网格目标值比让位前差这么多，就退回让位前的量并上锁。 */
+  worseM: 0.003,
+  /** 候选的探测步长（弧度）。 */
+  probeRad: (3 * Math.PI) / 180,
+  /** 单子步最多挪多少（弧度）：持久状态，限速防正反馈。 */
+  maxStepRad: (1.5 * Math.PI) / 180,
+  /** 总量上限（解剖上限由 `clampAnatomyAll` 兜底，这里更保守）。 */
+  maxRollRad: (12 * Math.PI) / 180,
+  maxYawRad: (14 * Math.PI) / 180,
+  /** 需求消失后每子步慢收多少（弧度）。 */
+  relaxPerSubstepRad: (0.2 * Math.PI) / 180,
+  /** 不许原路折返的窗口（子步）。比肘位的 24 长：让位量两个方向来回换会一直动、落不了定。 */
+  flipWindow: 60,
+  /**
+   * 两次评估之间至少隔几个子步（每次 5 个候选 × 两侧手臂，约 60ms，必须有节拍）。
+   *
+   * 候选只在「其余修正已经静下来」（不带状态的修正没动、关节变化够得上落定判据）的
+   * 那个子步末尾评估 —— 也就是求解器**本来就要宣布落定**的那一刻。
+   *
+   * 教训（36 组门禁 case-26）：在**过渡姿势**上评估会让让位锁进一个更差的终态 ——
+   * 子步 5 时实际穿深 32.1mm（落定后是 16.0mm），试摆说能降，于是让位定在 −3°，
+   * 落定时硬接触 24.6mm、手 7.4mm，比不让位差 8.6mm；安全阀看不出来（让位之后实际值
+   * 从没低于让位前的对照）。
+   */
+  everySubsteps: 3,
+  /** 一次求解里最多评估这么多次。 */
+  maxScans: 8,
+} as const
 const HAND_CONTACT = {
   enterM: -0.006,
   releaseM: 0.02,
@@ -457,6 +724,13 @@ const POLE_ALIGN_MARGIN = 0.02
  * 24 子步 = 0.2s（dt = 1/120）：比一次落定所需时间短得多，不会压住该换的肘位。
  */
 const POLE_FLIP_WINDOW = 24
+/**
+ * 一次求解里每侧最多换几次肘候选（2026-12-14 实测 case-23：候选表有 4 个方向，
+ * 「刚离开的那个不许立刻换回去」只挡 2 周期，3 个候选轮着换是 3 周期 —— 每子步都
+ * 记一次 `stateMoved`，永不落定）。换够这么多次说明肘位景观本身在转圈：锁住当前候选，
+ * 让求解器落定（宁可停在一个次优肘位，也比永不落定强）。
+ */
+const POLE_MAX_SWITCHES = 6
 /** 手臂 swivel 偏角不许原路折返的窗口（子步）。与 pole 的翻转窗口同量级。 */
 const ARM_SWIVEL_FLIP_WINDOW = 24
 
@@ -688,6 +962,9 @@ const TORQUE_CLAMP_ENABLED = false
  */
 const TORQUE_CLAMP_DEADBAND = 0.8
 
+/** 静态力矩上限每子步最多让肢体塌多少（弧度）：防一次性大跳，20° 足够在几个子步内到位。 */
+const STRENGTH_SAG_MAX_RAD = (20 * Math.PI) / 180
+
 /** 关节 → 力矩上限的键（capability.torque）与质量段的段名（bodyMass.segments）。 */
 const JOINT_TORQUE_KEY: Partial<Record<JointName, keyof Capability['torque']>> = {
   shoulderL: 'shoulder', shoulderR: 'shoulder',
@@ -747,7 +1024,7 @@ const BALANCE_SHIFT = { perSubstepM: 0.002, maxTotalM: 0.1 } as const
  * < 1（脚踝抬高 → 腿型变 → 脚朝向变 → 最低点跟着变，实测放大 1.9 倍），0.6 会
  * 2 周期振荡不落定 ✗；0.25 收敛 ✓。`maxM` 是总量封顶（脚不可能被顶到腰上）。
  */
-const GROUND_LIFT = { gain: 0.25, maxM: 0.3, deadbandM: 0.004 } as const
+const GROUND_LIFT = { gain: 0.25, maxM: 0.3, deadbandM: 0.004, releaseM: 0.01 } as const
 
 /**
  * 腿链投影的持久偏移（issue 010 Phase 3c 余项 D）：
@@ -875,6 +1152,42 @@ export class PoseSolver {
    * 的是目标），残余穿深其实没有任何东西兜 —— 这里补上。
    */
   private handContactOffsets = new Map<EndEffectorId, THREE.Vector3>()
+  /** 网格级窄相（宿主给不出就是 null）。 */
+  private selfContact: MeshSelfContact | null | undefined
+  /** 窄相目标面上一次刷新时的各段轴端点（动了才重刷）。 */
+  private selfContactAnchors: SelfContactAnchors | null = null
+  /** 窄相目标面是否已经刷新过（规范复位时清掉）。 */
+  private selfContactReady = false
+  /**
+   * 网格手接触的**链否决**（每只手一条）：上一子步按网格推了手之后，链的网格穿深变差
+   * 超过 `MESH_HAND.chainWorseM` 就把偏移退回推之前的量，并在一段时间内不再用网格信号
+   *（2026-12-14 实测 case-11：手推出上胸 9mm，上臂 / 前臂反而扎进上胸 20.8 / 26.3mm）。
+   */
+  private meshHandGuard = new Map<EndEffectorId, { chainBefore: number; offsetLen: number; blockedUntil: number }>()
+  /**
+   * 本子步量到的**手**网格间隙（按手记；没量到就不存）。手指卷曲量的间隙门读它：
+   * 代理量不出的「手贴着大腿」（stand 实测：手被网格接触推开 8.3mm 之后，代理读数
+   * 超过 3cm 的门槛，卷曲量给到 0.24，而网格说手离大腿只有 4.8mm）。
+   */
+  private handMeshGap = new Map<EndEffectorId, number>()
+  /** 网格链节投影的状态（每只手一条；见 `meshChainTakeover`）。 */
+  private meshChainState = new Map<EndEffectorId, {
+    /** 网格已经接管这个偏移（接管期间代理不许衰减它）。 */
+    held: boolean
+    /** 上一次推的时候链的网格穿深（改善即收的判据）。 */
+    lastDepth: number
+    /** 上一轮刚试探着收回了 1mm（再穿就推回去并停手）。 */
+    trial: boolean
+    /** 停手：这一次求解里这只手不再动这个偏移。 */
+    done: boolean
+    /** 推完还要复查几个子步。 */
+    pending: number
+    depthBefore: number
+    offsetLen: number
+    blockedUntil: number
+    /** 已被退回几次（封锁时长翻倍）。 */
+    blocks: number
+  }>()
   private handPushing = new Map<EndEffectorId, boolean>()
   /** 腿间接触修正的持久偏移（脚目标沿「离对侧腿远」的方向挪）。 */
   private legContactOffsets = new Map<EndEffectorId, THREE.Vector3>()
@@ -910,6 +1223,10 @@ export class PoseSolver {
   private localPoints = new Map<EndEffectorId, THREE.Vector3[]>()
   /** 各末端在自己的探针数组里的下标区间。 */
   private probeRanges = new Map<EndEffectorId, { start: number; count: number }>()
+  /** 趾上一子步是否判成「在面上」（施密特滞回的状态；每只脚一份）。 */
+  private readonly toeContact = new Map<'footL' | 'footR', boolean>()
+  /** 静态力矩上限的累积塌落角（弧度）与转轴（见 `applyStrengthLimit`；规范复位时清空）。 */
+  private readonly strengthSag = new Map<EndEffectorId, { angle: number; axis: THREE.Vector3 }>()
   /** 身体尺寸（首次复位时量一次）。 */
   private metrics: BodyMetrics = {
     hand: { along: 0.09, offset: 0.025 },
@@ -971,6 +1288,20 @@ export class PoseSolver {
   private armSwivelBudget: Record<'Left' | 'Right', number> = { Left: ARM_CONTACT.maxRateRad, Right: ARM_CONTACT.maxRateRad }
   private polePrev: Record<'Left' | 'Right', THREE.Vector3 | null> = { Left: null, Right: null }
   private poleSwitchedAt: Record<'Left' | 'Right', number> = { Left: -Infinity, Right: -Infinity }
+  /** 一次求解里每侧换过几次肘候选（到 `POLE_MAX_SWITCHES` 就锁住）。 */
+  private poleSwitchCount: Record<'Left' | 'Right', number> = { Left: 0, Right: 0 }
+  /** 锚定手肘位让位的爬山状态（每侧一份；见 `updateAnchoredRelief`）。 */
+  private anchorRelief: Record<'Left' | 'Right', AnchorReliefState> = {
+    Left: freshAnchorRelief(), Right: freshAnchorRelief(),
+  }
+  /** 锚定手目标的外推偏移（每侧一份，模型空间；见 `updateAnchorPush`）。 */
+  private anchorOffsets: Record<'Left' | 'Right', THREE.Vector3> = {
+    Left: new THREE.Vector3(), Right: new THREE.Vector3(),
+  }
+  /** 上一子步量到的最小间隙（手 + 前臂；米）。 */
+  private anchorPushGap: Record<'Left' | 'Right', number | undefined> = { Left: undefined, Right: undefined }
+  /** 上一子步有没有动过外推偏移（只在「推了却没变好」时冻结）。 */
+  private anchorPushMoved: Record<'Left' | 'Right', boolean> = { Left: false, Right: false }
   /** 子步计数（翻转窗口用；规范复位时归零）。 */
   private substepCount = 0
   /**
@@ -998,6 +1329,7 @@ export class PoseSolver {
   /** 记录一次换肘位（供翻转窗口判断）。 */
   private notePoleSwitch(side: 'Left' | 'Right', from: THREE.Vector3, to: THREE.Vector3): void {
     if (from.distanceToSquared(to) < 1e-12) return
+    this.poleSwitchCount[side]++
     this.stateMoved = true
     this.polePrev[side] = from.clone()
     this.poleSwitchedAt[side] = this.substepCount
@@ -1036,6 +1368,44 @@ export class PoseSolver {
   /** 手臂 swivel 的翻转窗口状态：上一次转动的方向与子步号。 */
   private armSwivelLastDir: Record<'Left' | 'Right', number> = { Left: 0, Right: 0 }
   private armSwivelSwitchedAt: Record<'Left' | 'Right', number> = { Left: -1000, Right: -1000 }
+  /** 躯干让位量（弧度）：脊柱侧弯（roll）与扭转（yaw），一半给 spine、一半给 chest。 */
+  private trunkYield = { roll: 0, yaw: 0 }
+  /** 本子步评估出来的让位目标（绝对量；null = 没有更好的候选）。 */
+  private trunkWish: { roll: number; yaw: number } | null = null
+  /** 最近一次评估的网格目标值（需求是否消失看它）。 */
+  private trunkScore = 0
+  /** 这一轮让位开始那一刻的实际目标值（之后只降不升地记最小值）与让位量（安全阀的对照）。 */
+  private trunkRefScore: number | null = null
+  private trunkRefYield: { roll: number; yaw: number } | null = null
+  private trunkPushing = false
+  private trunkDecaying = false
+  private trunkLocked = false
+  private trunkLastDir = { roll: 0, yaw: 0 }
+  private trunkSwitchedAt = { roll: -1000, yaw: -1000 }
+  private trunkScans = 0
+  /** 躯干让位量本子步动过（单独记：落定要看它，但「其余修正是否已静下来」不能看它）。 */
+  private trunkMoved = false
+  /** 上一次评估候选的子步号。 */
+  private trunkEvalAt = -Infinity
+  /** 上一子步的姿势有没有变过（变了安全阀才需要重新量实际值）。 */
+  private poseChanged = true
+  /** 关节表相对上一子步的最大变化（弧度）。 */
+  private jointDelta(): number {
+    let max = 0
+    for (const [j, r] of Object.entries(this.currentJoints)) {
+      const prev = this.prevJoints[j]
+      if (prev === undefined) return Infinity
+      const d = Math.max(Math.abs(r.x - prev.x), Math.abs(r.y - prev.y), Math.abs(r.z - prev.z))
+      if (d > max) max = d
+    }
+    return max
+  }
+  /** 规范复位时记下的脊柱基准角（没有头部目标时用）。 */
+  private spineBase: {
+    spine: { x: number; y: number; z: number }
+    chest: { x: number; y: number; z: number }
+    neck: { x: number; y: number; z: number }
+  } = { spine: { x: 0, y: 0, z: 0 }, chest: { x: 0, y: 0, z: 0 }, neck: { x: 0, y: 0, z: 0 } }
   /** 链解剖参数的缓存（只依赖绑定姿态的静息偏移，体型变才会变）。 */
   private readonly chainAnatomyCache = new Map<string, TwoBoneAnatomy>()
 
@@ -1163,6 +1533,9 @@ export class PoseSolver {
       for (const s of FINGER_CLEARANCE.samples) {
         minGap = Math.min(minGap, cloud.gap(p.goal.clone().addScaledVector(dir, s)))
       }
+      // 网格口径（宿主给得出窄相时）：手被网格接触推开之后代理读数会虚高，
+      // 以网格间隙为准（见 `handMeshGap` 的实测）。
+      minGap = Math.min(minGap, this.handMeshGap.get(id) ?? Infinity)
       // 拇指侧向支出手轴之外：手垂在体侧时真正贴上大腿的是拇指（stand 实测：只采样
       // 手轴会漏掉它，卷曲量给到 0.39 ⇒ 拇指扎进腿面 14.6mm）⇒ 补两个拇指侧采样点。
       const sideName = id === 'handL' ? 'Left' : 'Right'
@@ -1271,6 +1644,7 @@ export class PoseSolver {
     this.initialized = true
     // 深拷贝：调用方之后改自己的意图对象（面板拖拽 / 片段采样复用）不该改到求解器
     this.targets = cloneTargets(targets)
+
     for (const [id, p] of this.particles) {
       const t = this.targets.effectors[id]
       if (t === undefined) { this.particles.delete(id); this.dropEffectorState(id); continue }
@@ -1298,10 +1672,22 @@ export class PoseSolver {
     this.isSettled = false
     if (reset) {
       // 规范复位：骨骼先回到绑定姿态（零关节表），再由粒子解算接管
+      this.strengthSag.clear()
       this.chainOffsets.clear()
       this.chainPushing.clear()
       this.handContactOffsets.clear()
       this.handPushing.clear()
+      this.poleSwitchCount.Left = 0
+      this.poleSwitchCount.Right = 0
+      this.anchorRelief = { Left: freshAnchorRelief(), Right: freshAnchorRelief() }
+      this.anchorOffsets.Left.set(0, 0, 0)
+      this.anchorOffsets.Right.set(0, 0, 0)
+      this.anchorPushGap = { Left: undefined, Right: undefined }
+      this.anchorPushMoved = { Left: false, Right: false }
+      this.meshHandGuard.clear()
+      this.meshChainState.clear()
+      this.handMeshGap.clear()
+      this.selfContactReady = false
       this.legContactOffsets.clear()
       this.legPushing.clear()
       this.legPullBlockedUntil.clear()
@@ -1309,6 +1695,25 @@ export class PoseSolver {
       this.chainAnatomyCache.clear()
       this.armSwivelLastDir = { Left: 0, Right: 0 }
       this.armSwivelSwitchedAt = { Left: -1000, Right: -1000 }
+      this.trunkYield = { roll: 0, yaw: 0 }
+      this.trunkWish = null
+      this.trunkScore = 0
+      this.trunkRefScore = null
+      this.trunkRefYield = null
+      this.trunkPushing = false
+      this.trunkDecaying = false
+      this.trunkLocked = false
+      this.trunkLastDir = { roll: 0, yaw: 0 }
+      this.trunkSwitchedAt = { roll: -1000, yaw: -1000 }
+      this.trunkScans = 0
+      this.trunkMoved = false
+      this.trunkEvalAt = -Infinity
+      this.poseChanged = true
+      this.spineBase = {
+        spine: { ...this.currentJoints.spine },
+        chest: { ...this.currentJoints.chest },
+        neck: { ...this.currentJoints.neck },
+      }
       this.resetPoleChoice()
       this.substepCount = 0
       this.currentJoints = this.zeroJoints()
@@ -1344,6 +1749,7 @@ export class PoseSolver {
    * 历史的偏移 ⇒ 同一个目标解出不同的姿势。
    */
   private dropEffectorState(id: EndEffectorId): void {
+    this.strengthSag.delete(id)
     this.chainOffsets.delete(id)
     this.chainPushing.delete(id)
     this.handContactOffsets.delete(id)
@@ -1356,11 +1762,16 @@ export class PoseSolver {
     this.groundLift.delete(id)
     this.groundDig.delete(id)
     this.legChainOffsets.delete(id)
+    if (id === 'footL' || id === 'footR') this.toeContact.delete(id)
     if (id === 'handL' || id === 'handR') {
       const side = id === 'handL' ? 'Left' : 'Right'
       this.armShrunk[side] = false
       this.armSwivel[side] = 0
       this.armSwivelBudget[side] = ARM_CONTACT.maxRateRad
+      this.anchorRelief[side] = freshAnchorRelief()
+      this.anchorOffsets[side].set(0, 0, 0)
+      this.anchorPushGap[side] = undefined
+      this.anchorPushMoved[side] = false
     }
   }
 
@@ -1495,9 +1906,18 @@ export class PoseSolver {
     this.metricsReady = true
   }
 
-  /** 当前关节表（表现层输出）。 */
+  /**
+   * 当前关节表（表现层输出）。
+   *
+   * 返回**深拷贝**：此前直接返回内部 `currentJoints` 引用，调用方（或测试里
+   * `const prev = solver.joints()`）与求解器共享同一对象，下一次 step 会同时改掉
+   * 调用方手里的「旧值」→ 连续动作的帧间差与腕稳定性门禁恒为 0（issue 011 已知
+   * 局限第 5 条的测试别名掩盖）。表现层仍拿到逐位相同的数值。
+   */
   joints(): JointRotations {
-    return this.currentJoints
+    const out: JointRotations = {}
+    for (const [j, r] of Object.entries(this.currentJoints)) out[j] = { x: r.x, y: r.y, z: r.z }
+    return out
   }
 
   /**
@@ -1586,14 +2006,17 @@ export class PoseSolver {
     this.isSettled = true
   }
 
-  /** 推进 n 个子步（默认 substepsPerStep），返回当前关节表。 */
+  /** 推进 n 个子步（默认 substepsPerStep），返回当前关节表深拷贝。 */
   step(substeps = this.cfg.substepsPerStep): JointRotations {
+    // 已落定：再 step 不应把已稳定的姿势重新唤醒（补丁层的有状态修正会在落定后
+    // 继续蠕动：sit 反复 step(1) 曾出现腕关节 13° 的周期震荡，门禁因引用别名没看见）。
+    if (this.isSettled) return this.joints()
     for (let i = 0; i < substeps; i++) {
       this.chainCorrectionCount = 0
       this.substep()
       if (this.isSettled) break
     }
-    return this.currentJoints
+    return this.joints()
   }
 
   /** 诊断：最近一个子步的链节修正触发次数。 */
@@ -1601,19 +2024,22 @@ export class PoseSolver {
     return this.chainCorrectionCount
   }
 
-  /** 推进到落定（固定子步上限 → 确定性）。 */
+  /** 推进到落定（固定子步上限 → 确定性），返回关节表深拷贝。 */
   settle(): JointRotationsResult {
-    for (let i = 0; i < this.cfg.maxSubsteps; i++) {
-      this.substep()
-      if (this.isSettled) break
+    if (!this.isSettled) {
+      for (let i = 0; i < this.cfg.maxSubsteps; i++) {
+        this.substep()
+        if (this.isSettled) break
+      }
     }
-    return { joints: this.currentJoints, settled: this.isSettled }
+    return { joints: this.joints(), settled: this.isSettled }
   }
 
   // ── 单个子步 ───────────────────────────────────────────────────────
   private substep(): void {
     this.substepCount++
     this.stateMoved = false
+    this.trunkMoved = false
     this.movedByM = 0
     this.armSwivelBudget.Left = ARM_CONTACT.maxRateRad
     this.armSwivelBudget.Right = ARM_CONTACT.maxRateRad
@@ -1621,6 +2047,15 @@ export class PoseSolver {
     this.capabilityCache = undefined
     this.refreshGoals()
     this.solveIk()
+    // 躯干让位放在 IK **之后**：评估的是这个子步刚算出来的姿势，而且正好赶在落定判据
+    // 之前 —— 其余修正已经静下来的那一刻（放 IK 之前评估的是上一子步的姿势，且那之后
+    // 求解器直接宣布落定，评估根本轮不到）。
+    if (this.cfg.trunkYield) {
+      this.evaluateTrunkYield()
+      this.updateTrunkYield()
+    }
+    if (this.cfg.meshAnchored) this.updateAnchoredRelief()
+    if (this.cfg.anchorPush) this.updateAnchorPush()
     this.updateSettled()
   }
 
@@ -1651,12 +2086,20 @@ export class PoseSolver {
     /** false = 候选评估（收回 / 方向扫掠）：只套用当前偏角，不扫、不改状态。 */
     commit = true,
   ): THREE.Vector3 {
-    const pole = upperDir !== null ? upperDir.clone() : this.chooseArmPole(side, chain, target, hint, align)
+    const anchored = this.targets.effectors[side === 'Left' ? 'handL' : 'handR']?.anchor !== undefined
+    // 锚定手在搜索期间用冻结的基准 pole（见 `updateAnchoredRelief`）。
+    const frozen = anchored ? this.anchorRelief[side].pole : null
+    const pole = upperDir !== null ? upperDir.clone() : (frozen ?? this.chooseArmPole(side, chain, target, hint, align))
     if (!this.cfg.armContact) return pole
-    // **锚定手不参与肘位让路**（issue 010 Phase 3b 余项②）：锚点语义就是接触（手搭腿 /
-    // 手贴面），链贴着身体正是姿势本身；让解析器去扫肘位会把前臂从腿上掀起来
-    // （实测 sit：手-腿间隙 −11.8mm、手入大腿 18mm）✓。
-    if (this.targets.effectors[side === 'Left' ? 'handL' : 'handR']?.anchor !== undefined) return pole
+    // **锚定手不参与代理口径的肘位让路**（issue 010 Phase 3b 余项②）：锚点语义就是接触
+    //（手搭腿 / 手贴面），链贴着身体正是姿势本身；让代理解析器去扫肘位会把前臂从腿上掀起来
+    //（实测 sit：手-腿间隙 −11.8mm、手入大腿 18mm）✓。锚定手的偏角只由
+    // `updateAnchoredRelief`（子步末、按实际网格读数爬山）改，这里只负责把当前偏角套上去。
+    if (anchored) {
+      const axis = target.clone().sub(chain.shoulderPos)
+      if (axis.lengthSq() < 1e-10) return pole
+      return pole.clone().applyAxisAngle(axis.normalize(), this.armSwivel[side])
+    }
     return this.resolveArmContact(side, chain, target, pole, commit)
   }
 
@@ -1769,9 +2212,507 @@ export class PoseSolver {
     // 偏角是相对「肩→腕」轴的角度，不同候选目标的轴不同，让候选改状态就会把它搅乱
     //（实测基体 case-18：偏角在 120~135° 之间 4 周期翻转、永不落定）✓。
     if (!commit) return at(pickAng)
-    // 速率限制：**每子步**最多转 maxRateRad（反馈环限速）。预算按子步记，不按调用记 ——
-    // armPole 在一个子步里会被调好几次（主解 + 收回候选 + 方向扫掠），按调用限速等于
-    // 没限（实测一个子步里偏角能跳 112°）。
+    return at(this.commitSwivel(side, cur, pickAng))
+  }
+
+  /**
+   * 脊柱 / 胸 / 颈的基准角：有头部目标时按前倾角分摊，否则用规范复位时记下的基准角。
+   */
+  private spineBaseAngles(): {
+    spine: { x: number; y: number; z: number }
+    chest: { x: number; y: number; z: number }
+    neck: { x: number; y: number; z: number }
+  } {
+    if (this.targets.head === undefined) return this.spineBase
+    const pelvis = this.host.boneAt('mixamorigHips')
+    const dir = tmpA.set(this.targets.head.x, this.targets.head.y, this.targets.head.z).sub(pelvis).normalize()
+    // 与世界竖直的夹角 = 前倾角（正值 = 前倾 ✓，与 poses.ts 的 spine.x 语义一致）
+    const pitch = Math.atan2(dir.z, Math.max(1e-6, dir.y))
+    const share = 0.4
+    return {
+      spine: { x: pitch * share, y: 0, z: 0 },
+      chest: { x: pitch * share, y: 0, z: 0 },
+      neck: { x: pitch * (1 - share * 2), y: 0, z: 0 },
+    }
+  }
+
+  /**
+   * 躯干让位候选的网格目标值（越小越好）：把候选让位量写进脊柱 → 摆上去 → 刷新窄相
+   * 目标面 → **两侧**手臂按锁骨节律与当前肘位各重解一次 → 量
+   * max(链穿深, 手穿深 − 容差)，取两侧里最差的。
+   *
+   * 两侧都量：躯干一转两条手臂一起变，只量穿透的那一侧会让「修好左手、弄坏右手」的
+   * 候选蒙混过关（v2 第一版实测 case-48 软接触 36.0 → 52.6mm）。手也计入：躯干一动头
+   * 跟着动，手相对头的位置会变（v2 第一版实测 case-44 拇指入头 0 → 66.3mm）。
+   */
+  private trunkTrialScore(roll: number, yaw: number): number {
+    const sc = this.refreshSelfContact()
+    const trial = this.host.trialPose
+    if (sc === null || trial === undefined) return 0
+    const joints = this.currentJoints
+    const binding = this.host.binding
+    const zSign = binding.zSign
+    const root = this.rootForPose()
+    const extras = this.currentFingerExtras()
+    const saved = {
+      spine: joints.spine, chest: joints.chest, clavicleL: joints.clavicleL, clavicleR: joints.clavicleR,
+    }
+    const base = this.spineBaseAngles()
+    joints.spine = { x: base.spine.x, y: base.spine.y + yaw * 0.5, z: base.spine.z + roll * 0.5 }
+    joints.chest = { x: base.chest.x, y: base.chest.y + yaw * 0.5, z: base.chest.z + roll * 0.5 }
+    let worst = 0
+    try {
+      trial(joints, root, [], extras, () => {
+        // 骨架此刻停在候选脊柱上（嵌套的 trial 用完还原到候选姿势）
+        const at = (name: string): THREE.Vector3 => this.host.boneAt(name)
+        sc.refreshTargets((verts) => trial(joints, root, verts, extras), {
+          hips: at(BONE.hips), spine3: at(BONE.spine3), neck: at(BONE.neck), headTop: at(BONE.headTop),
+          hipL: at(BONE.upLegL), kneeL: at(BONE.legL), ankleL: at(BONE.footL),
+          hipR: at(BONE.upLegR), kneeR: at(BONE.legR), ankleR: at(BONE.footR),
+        })
+        for (const side of ['Left', 'Right'] as const) {
+          const id: EndEffectorId = side === 'Left' ? 'handL' : 'handR'
+          const p = this.particles.get(id)
+          if (p === undefined) continue
+          const sJoint = side === 'Left' ? 'shoulderL' : 'shoulderR'
+          const eJoint = side === 'Left' ? 'elbowL' : 'elbowR'
+          const wJoint = side === 'Left' ? 'wristL' : 'wristR'
+          const cJoint = side === 'Left' ? 'clavicleL' : 'clavicleR'
+          const upperOffset = chainOffset(binding, sJoint, eJoint)
+          const foreOffset = chainOffset(binding, eJoint, wJoint)
+          const clavBone = JOINT_BONES[cJoint]
+          const chestQuat = this.host.boneParentQuat(clavBone)
+          const clavPos = this.host.boneAt(clavBone)
+          const shoulderLive = this.host.boneAt(JOINT_BONES[sJoint])
+          const toGoal = p.goal.clone().sub(shoulderLive)
+          const chestDown = new THREE.Vector3(0, -1, 0).applyQuaternion(chestQuat)
+          const elevationDeg = toGoal.lengthSq() < 1e-12
+            ? 0
+            : (toGoal.normalize().angleTo(chestDown) * 180) / Math.PI
+          const clavUpDeg = THREE.MathUtils.clamp(
+            SCAPULAR_RHYTHM.gain * Math.max(0, elevationDeg - SCAPULAR_RHYTHM.startDeg),
+            0,
+            SCAPULAR_RHYTHM.maxDeg,
+          )
+          const fwdAxis = new THREE.Vector3(0, 0, 1).applyQuaternion(chestQuat)
+          const sideSign = (side === 'Left' ? 1 : -1) * zSign
+          const clavQ = new THREE.Quaternion().setFromAxisAngle(fwdAxis, sideSign * (clavUpDeg * Math.PI) / 180)
+          const clavWorld = chestQuat.clone().multiply(clavQ)
+          const armRest = binding.boneRest.get(JOINT_BONES[sJoint])
+          const clavRest = binding.boneRest.get(clavBone)
+          const armOff = armRest !== undefined && clavRest !== undefined
+            ? armRest.clone().sub(clavRest)
+            : new THREE.Vector3()
+          const shoulderPos = clavPos.clone().add(armOff.applyQuaternion(clavWorld))
+          const chain = { shoulderPos, parentQuat: clavWorld, upperOffset, foreOffset }
+          const target = clampToReach(
+            shoulderPos, p.goal, upperOffset.length(), foreOffset.length(), JOINT_LIMITS.elbowFlexMaxDeg,
+          )
+          const pole = this.currentArmPole(side, chain, target)
+          const ik = this.solveChain(chain, target, pole, 'arm', side)
+          const anchored = this.targets.effectors[id]?.anchor !== undefined
+          const arm = this.trialArmEulers(side, chain, target, ik, anchored)
+          const trialJoints: JointRotations = {
+            ...joints,
+            [cJoint]: localQuatToPoseEuler(clavQ, zSign),
+            [sJoint]: localQuatToPoseEuler(ik.shoulderLocal, zSign),
+            [eJoint]: arm.elbow,
+            [wJoint]: arm.wrist,
+          }
+          const d = sc.armDepth(side, (verts) => trial(trialJoints, root, verts, extras), shoulderPos)
+          worst = Math.max(worst, d.chain, Math.max(0, d.hand - ANCHOR_RELIEF.handTolM))
+        }
+      })
+    } finally {
+      joints.spine = saved.spine
+      joints.chest = saved.chest
+      joints.clavicleL = saved.clavicleL
+      joints.clavicleR = saved.clavicleR
+      // 目标面被候选刷新过：强制下一次 `refreshSelfContact` 按当前姿势重建
+      this.selfContactReady = false
+    }
+    return worst
+  }
+
+  /**
+   * 躯干让位：每子步先核验**实际**姿势（安全阀），其余修正静下来之后才按节拍评估候选
+   * （roll ± / yaw ± 各 `probeRad`），挑明显更好的那个记成让位目标。
+   */
+  private evaluateTrunkYield(): void {
+    const cur = this.trunkYield
+    const delta = this.jointDelta()
+    const changed = this.stateMoved || this.movedByM > 0 || this.balanceMoved > 0 || this.contactMoved > 0 || delta > 0
+    let actual: number | null = null
+    // 安全阀（每子步，不等节拍）：候选是**预测**出来的（试摆里手臂的重解与主路径不完全
+    // 同一条链），让位之后实际姿势反而变差就退回并上锁。对照 = 这一轮里见到的**最小**
+    // 实际值，退回到那个值对应的让位量（不是退回零：让位是 1.5°/子步挪过去的，退回零
+    // 会把已经挣到的净空一起丢掉）。
+    //
+    // 两条实测教训：
+    //   · 36 组门禁 case-2：让位给另一条手臂腾了位置，这条手臂的前臂反而扎进躯干
+    //     23.7mm（试摆没预见到）；
+    //   · 100 组 case-95：子步 22 让位再挪 1.5°，实际穿深从 4.6mm 跳到 33.8mm，子步 24
+    //     就落定了 —— 核验原先只挂在评估节拍上（每 3 子步），根本没赶上。
+    // 姿势没变过就沿用上次的读数（量一次要蒙皮 + 两侧窄相，约 3ms）。
+    if (this.trunkRefScore !== null && this.trunkRefYield !== null && changed) {
+      actual = this.trunkActualScore()
+      if (actual > this.trunkRefScore + TRUNK_YIELD.worseM) {
+        this.trunkYield = { ...this.trunkRefYield }
+        this.trunkWish = null
+        this.trunkLocked = true
+        this.trunkPushing = true
+        this.trunkRefScore = null
+        this.trunkRefYield = null
+        this.trunkMoved = true
+        return
+      }
+      if (actual < this.trunkRefScore) {
+        this.trunkRefScore = actual
+        this.trunkRefYield = { ...cur }
+      }
+    }
+    // 上锁之后不再评估候选（退回让位量只是止损，再扫会把躯干重新推走）。
+    if (this.trunkLocked) return
+    // 其余修正静下来（= 够得上落定判据）才评估候选；让位量自己在挪的时候不评估。
+    const quiet = !this.stateMoved && this.movedByM <= 2e-4 && this.balanceMoved <= 1e-4 && this.contactMoved <= 1e-4
+      && delta < this.cfg.settleJointDelta
+    if (!quiet) return
+    if (this.substepCount - this.trunkEvalAt < TRUNK_YIELD.everySubsteps) return
+    this.trunkEvalAt = this.substepCount
+    if (this.trunkScans >= TRUNK_YIELD.maxScans) return
+    if (actual === null) actual = this.trunkActualScore()
+    const now = this.trunkTrialScore(cur.roll, cur.yaw)
+    this.trunkScore = now
+    // 这一轮结束：没有穿模可修，或没有更好的候选了。让位量还没收回零之前对照继续留着
+    // （慢收的过程同样要核验，否则「收回去之后又变差」没人管）。
+    const endEpisode = (): void => {
+      this.trunkWish = null
+      if (this.trunkYield.roll === 0 && this.trunkYield.yaw === 0) {
+        this.trunkRefScore = null
+        this.trunkRefYield = null
+      }
+    }
+    // 实际与试摆必须**都**看见穿模才动躯干：试摆里手臂的重解不含主路径的链节投影与接触
+    // 偏移，两者不一致时候选的排序没有意义。实测 biomech fuzz 的 case-55 / case-76：实际
+    // 穿深 0.0mm、试摆说超过 6mm，让位一动就把求解拖进永不落定的翻转。
+    if (actual <= TRUNK_YIELD.enterM || now <= TRUNK_YIELD.enterM) {
+      endEpisode()
+      return
+    }
+    this.trunkScans++
+    const probe = TRUNK_YIELD.probeRad
+    const cands: Array<[number, number]> = [[probe, 0], [-probe, 0], [0, probe], [0, -probe]]
+    let best = now
+    let bestAt: [number, number] | null = null
+    for (const [dr, dy] of cands) {
+      const r = THREE.MathUtils.clamp(cur.roll + dr, -TRUNK_YIELD.maxRollRad, TRUNK_YIELD.maxRollRad)
+      const y = THREE.MathUtils.clamp(cur.yaw + dy, -TRUNK_YIELD.maxRollRad, TRUNK_YIELD.maxYawRad)
+      if (Math.abs(r - cur.roll) < 1e-6 && Math.abs(y - cur.yaw) < 1e-6) continue
+      const c = this.trunkTrialScore(r, y)
+      if (c < best - TRUNK_YIELD.betterM) {
+        best = c
+        bestAt = [r, y]
+      }
+    }
+    if (bestAt === null) {
+      endEpisode()
+      return
+    }
+    this.trunkWish = { roll: bestAt[0], yaw: bestAt[1] }
+    if (this.trunkRefScore === null) {
+      this.trunkRefScore = actual
+      this.trunkRefYield = { ...cur }
+    }
+  }
+
+  /** 实际姿势（当前关节表蒙皮出来的）两条手臂的真网格目标值，取最差的。 */
+  private trunkActualScore(): number {
+    const sc = this.refreshSelfContact()
+    if (sc === null) return 0
+    let worst = 0
+    for (const side of ['Left', 'Right'] as const) {
+      const shoulder = this.host.boneAt(side === 'Left' ? BONE.armL : BONE.armR)
+      const d = sc.armDepth(side, (verts) => this.meshSkin(verts), shoulder)
+      worst = Math.max(worst, d.chain, Math.max(0, d.hand - ANCHOR_RELIEF.handTolM))
+    }
+    return worst
+  }
+
+  /**
+   * 按评估出来的目标挪躯干让位量：限速 + 每根轴的翻转窗口；需求消失后慢收，收的过程
+   * 里再被推就上锁不再收（否则「推—收」来回摆、落不了定）。
+   */
+  private updateTrunkYield(): void {
+    const roll0 = this.trunkYield.roll
+    const yaw0 = this.trunkYield.yaw
+    const wish = this.trunkWish
+    const allow = (axis: 'roll' | 'yaw', dir: number): number => {
+      if (dir === 0) return 0
+      if (
+        this.trunkLastDir[axis] !== 0
+        && dir !== this.trunkLastDir[axis]
+        && this.substepCount - this.trunkSwitchedAt[axis] < TRUNK_YIELD.flipWindow
+      ) return 0
+      this.trunkLastDir[axis] = dir
+      this.trunkSwitchedAt[axis] = this.substepCount
+      return dir
+    }
+    if (wish !== null) {
+      this.trunkPushing = true
+      if (this.trunkDecaying) this.trunkLocked = true
+      this.trunkDecaying = false
+      const dR = wish.roll - roll0
+      const dY = wish.yaw - yaw0
+      const stepR = allow('roll', Math.sign(dR)) * Math.min(Math.abs(dR), TRUNK_YIELD.maxStepRad)
+      const stepY = allow('yaw', Math.sign(dY)) * Math.min(Math.abs(dY), TRUNK_YIELD.maxStepRad)
+      this.trunkYield.roll = THREE.MathUtils.clamp(roll0 + stepR, -TRUNK_YIELD.maxRollRad, TRUNK_YIELD.maxRollRad)
+      this.trunkYield.yaw = THREE.MathUtils.clamp(yaw0 + stepY, -TRUNK_YIELD.maxRollRad, TRUNK_YIELD.maxYawRad)
+    } else {
+      if (this.trunkPushing && this.trunkScore <= TRUNK_YIELD.enterM) this.trunkPushing = false
+      if (!this.trunkPushing && !this.trunkLocked) {
+        const r = TRUNK_YIELD.relaxPerSubstepRad
+        this.trunkYield.roll = Math.abs(roll0) <= r ? 0 : roll0 - Math.sign(roll0) * r
+        this.trunkYield.yaw = Math.abs(yaw0) <= r ? 0 : yaw0 - Math.sign(yaw0) * r
+        if (this.trunkYield.roll !== roll0 || this.trunkYield.yaw !== yaw0) this.trunkDecaying = true
+      }
+    }
+    if (Math.abs(this.trunkYield.roll - roll0) > 1e-9 || Math.abs(this.trunkYield.yaw - yaw0) > 1e-9) {
+      this.trunkMoved = true
+    }
+  }
+
+  /**
+   * 锚定手在**基准肘位**（偏角 0）下的指尖方向（肘 → 腕）。
+   *
+   * 手搭在面上时朝向由面决定，不该跟着肘位让位转：主路径与试摆都按它摆腕（再按腕的
+   * 解剖限度夹取），所以肘让开多少，手在世界里基本不动。
+   */
+  private anchoredHandForward(
+    side: 'Left' | 'Right',
+    chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
+    target: THREE.Vector3,
+  ): THREE.Vector3 {
+    const p = this.particles.get(side === 'Left' ? 'handL' : 'handR')
+    const base = p?.upperDir != null ? p.upperDir.clone() : this.poleChoice[side].clone()
+    const ik0 = this.solveChain(chain, target, base, 'arm', side)
+    const d = target.clone().sub(ik0.elbowPos)
+    return d.lengthSq() > 1e-12 ? d.normalize() : new THREE.Vector3(0, -1, 0)
+  }
+
+  /**
+   * 候选肘位下按主路径同一套规则摆出的肘 / 腕关节（欧拉）。
+   *
+   * 试摆里若只换肩 / 肘、腕沿用上一子步的值，候选肘位下的手朝向就是**错的** —— 实际
+   * 求解里手跟着前臂转（实测：试摆判手不穿、实际摆出来手扎进躯干 46mm）。这里把主路径
+   * 的手系推导照搬一遍：手顺前臂 + 掌心朝体侧 → 腕夹取 → 腕滚转搬到前臂（截到解剖上限
+   * 85°，截断时手的朝向会变）。指尖避让（keepFingersOut）依赖上一子步的探针偏移，试摆
+   * 里不重跑。
+   */
+  private trialArmEulers(
+    side: 'Left' | 'Right',
+    chain: { shoulderPos: THREE.Vector3; parentQuat: THREE.Quaternion; upperOffset: THREE.Vector3; foreOffset: THREE.Vector3 },
+    target: THREE.Vector3,
+    ik: TwoBoneSolution,
+    anchored = true,
+  ): { elbow: { x: number; y: number; z: number }; wrist: { x: number; y: number; z: number } } {
+    const zSign = this.host.binding.zSign
+    const p = this.particles.get(side === 'Left' ? 'handL' : 'handR')
+    const foreDir = target.clone().sub(ik.elbowPos)
+    if (foreDir.lengthSq() < 1e-12) foreDir.set(0, -1, 0)
+    foreDir.normalize()
+    // 锚定手：手朝向按基准肘位下的前臂方向（不跟肘走）；自由手：跟着候选前臂走。
+    const forward = p?.forward != null
+      ? p.forward.clone()
+      : anchored ? this.anchoredHandForward(side, chain, target) : foreDir.clone()
+    const normal = p?.normal != null ? p.normal.clone() : this.inwardPalmDir(chain.shoulderPos, side)
+    const desired = makeHandFrame(clampWristPose(forward, foreDir, normal), normal)
+    const elbowWorld = chain.parentQuat.clone().multiply(ik.shoulderLocal).multiply(ik.elbowLocal)
+    const wristLocal = solveHandOrientation(this.restFrames[side], desired, elbowWorld)
+    const restQuat = this.host.restBoneQuat(BONE[side === 'Left' ? 'foreArmL' : 'foreArmR'])
+    if (restQuat !== undefined) wristLocal.multiply(restQuat)
+    // 腕的轴向滚转搬到前臂（与主路径同一套代数）
+    const R = elbowWorld.clone().multiply(wristLocal).multiply(elbowWorld.clone().invert())
+    const { twistDeg } = swingTwist(R, foreDir)
+    const capped = THREE.MathUtils.clamp(twistDeg, -WRIST_LIMITS.forearmPronationMaxDeg, WRIST_LIMITS.forearmPronationMaxDeg)
+    const twistWorld = new THREE.Quaternion().setFromAxisAngle(foreDir, (capped * Math.PI) / 180)
+    const shoulderWorld = chain.parentQuat.clone().multiply(ik.shoulderLocal)
+    const qShoulder = shoulderWorld.clone().invert().multiply(twistWorld).multiply(shoulderWorld)
+    const elbowLocal = ik.elbowLocal.clone().premultiply(qShoulder)
+    const twistLocal = elbowWorld.clone().invert().multiply(twistWorld).multiply(elbowWorld)
+    return {
+      elbow: localQuatToPoseEuler(elbowLocal, zSign),
+      wrist: localQuatToPoseEuler(twistLocal.clone().invert().multiply(wristLocal), zSign),
+    }
+  }
+
+  /**
+   * 锚定手的肘位让位（issue 010 Phase 3）：手钉在锚点上，肘绕「肩→腕」轴让开。
+   *
+   * **按实际读数搜索，不靠试摆预测**（2026-12-15 改）：锚定手的目标点不会被别的修正挪动
+   * （手接触 / 链节投影 / 代理肘位解析都跳过锚定手），偏角是这条手臂唯一的状态 ⇒ 姿势是
+   * 偏角的确定函数。所以直接「把偏角挪到候选 → 下一个子步量实际网格穿深 → 记下最好的 →
+   * 落定到最好的那个」。试摆预测对手有 ±6mm 的偏差（锚点按代理量表面、审计按真网格量），
+   * 压不住手项，这是上一版四道闸之后仍是交易的原因。
+   *
+   * 搜索期间**冻结基准 pole**：`chooseArmPole` 按净空与对齐挑候选并写回 `poleChoice`，
+   * 偏角一挪它就可能换候选，于是「退回同一个偏角」解出来的是另一个姿势（实测 100 组
+   * case-31：偏角退回 0° 之后手从 24.2mm 变成 66.5mm）。
+   *
+   * 放在子步末（IK 之后）跑：量的是这个子步刚算出来的姿势。
+   */
+  private updateAnchoredRelief(): void {
+    if (!this.cfg.meshContact || !this.cfg.meshAnchored) return
+    const sc = this.refreshSelfContact()
+    if (sc === null) return
+    const rate = ANCHOR_RELIEF.stepRad
+    for (const side of ['Left', 'Right'] as const) {
+      if (this.targets.effectors[side === 'Left' ? 'handL' : 'handR']?.anchor === undefined) continue
+      const st = this.anchorRelief[side]
+      const cur = this.armSwivel[side]
+      const { main, cost: score } = this.armMeshScore(sc, side)
+      const moveToward = (ang: number): boolean => {
+        const delta = THREE.MathUtils.clamp(ang - this.armSwivel[side], -rate, rate)
+        if (Math.abs(delta) < 1e-9) return true
+        this.armSwivel[side] += delta
+        this.stateMoved = true
+        return Math.abs(ang - this.armSwivel[side]) < 1e-9
+      }
+      switch (st.phase) {
+        case 'idle': {
+          if (this.substepCount < ANCHOR_RELIEF.warmup) break
+          if (main <= ANCHOR_RELIEF.enterM) { st.best = score; break }
+          if (st.rounds >= ANCHOR_RELIEF.maxRounds) { st.best = score; st.phase = 'done'; break }
+          if (st.pole === null) st.pole = this.poleChoice[side].clone()
+          st.rounds++
+          st.from = cur
+          st.base = score
+          st.bestAng = cur
+          st.bestScore = score
+          st.queue = ANCHOR_RELIEF.sweepDeg
+            .map((d) => cur + (d * Math.PI) / 180)
+            .filter((a) => Math.abs(a) <= ANCHOR_RELIEF.maxRad)
+          st.phase = 'move'
+          break
+        }
+        case 'move':
+          // 偏角到位之后，这一步的姿势要到下一个子步才解出来：那时才判。
+          if (moveToward(st.queue[0]!)) st.phase = 'judge'
+          break
+        case 'judge': {
+          if (score < st.bestScore - ANCHOR_RELIEF.betterM) {
+            st.bestAng = cur
+            st.bestScore = score
+          }
+          st.queue.shift()
+          st.phase = st.queue.length === 0 ? 'settle' : 'move'
+          break
+        }
+        case 'settle':
+          if (moveToward(st.bestAng)) {
+            st.best = st.bestScore
+            st.phase = 'done'
+          }
+          break
+        case 'done':
+          // 冻结之后姿势还会因躯干让位 / 根位变：比落定时的读数差太多就再探一轮。
+          if (score > st.best + ANCHOR_RELIEF.worseM && st.rounds < ANCHOR_RELIEF.maxRounds) st.phase = 'idle'
+          break
+      }
+    }
+  }
+
+  /**
+   * 一侧手臂在**当前姿势**下的网格读数：`main` = max(链穿深, 手穿深 − 容差)（要不要
+   * 动肘看它），`cost` = main + 权重 × 手穿深（候选之间比这个）。
+   */
+  /**
+   * 这只脚的**趾**是不是在支撑面上：取上一子步的姿势、把两个趾关节放平（趾跟着足骨走）
+   * 重新蒙皮，量趾顶点的最低点；离 `groundY` 不超过 `TOE_JOINT.contactM` 算「在面上」，
+   * 已经在面上之后要离面超过 `TOE_JOINT.releaseM` 才算离开（施密特滞回）。
+   *
+   * 判据刻意不读**当前**的趾顶点：趾角一变趾尖就动，判据跟着变，下一子步又反过来 ——
+   * 那是周期 2 的翻来覆去（见 `TOE_JOINT.releaseM` 的实测记录）。放平的趾只取决于足骨
+   * 的位姿，与趾角无关。
+   */
+  private toesInContact(id: 'footL' | 'footR'): boolean {
+    const toe = this.host.toeProbes?.(id) ?? []
+    if (toe.length === 0) return false
+    const flat = { ...this.prevJoints, toesL: { x: 0, y: 0, z: 0 }, toesR: { x: 0, y: 0, z: 0 } } as JointRotations
+    const pos = this.host.applyPose(flat, this.rootForPose(), toe, this.currentFingerExtras())
+    let minY = Infinity
+    for (let k = 0; k < toe.length; k++) minY = Math.min(minY, pos[k * 3 + 1]!)
+    if (!Number.isFinite(minY)) return false
+    const h = minY - this.cfg.groundY
+    const was = this.toeContact.get(id) ?? false
+    const now = was ? h <= TOE_JOINT.releaseM : h <= TOE_JOINT.contactM
+    this.toeContact.set(id, now)
+    return now
+  }
+
+  private armMeshScore(sc: MeshSelfContact, side: 'Left' | 'Right'): { main: number; cost: number } {
+    const shoulder = this.host.boneAt(side === 'Left' ? BONE.armL : BONE.armR)
+    const d = sc.armDepth(side, (verts) => this.meshSkin(verts), shoulder)
+    const main = Math.max(d.chain, Math.max(0, d.hand - ANCHOR_RELIEF.handTolM))
+    return { main, cost: main + ANCHOR_RELIEF.handWeight * d.hand }
+  }
+
+  /**
+   * 锚定手的外推（子步末；累积积分器，写法同地面抬升 `applyGroundLift`）。
+   *
+   * 锚定手的目标点此前被整个排除在接触修正之外（锚点语义 = 贴在面上），于是两处穿模没人
+   * 管：① 手陷在**自己的锚点体段**里（锚点按代理表面定位，审计按真网格量，差 5~12mm）；
+   * ② 前臂穿过别处（躯干 / 另一条腿）。这里按真网格的**最小间隙**（手 + 前臂）把目标沿
+   * 穿模点的外推方向顶出去。
+   *
+   * · 推：间隙 < −`enterM` 时加 `gain × (陷深 − targetM)`，单子步限速 `maxStepM`，总量
+   *   限 `maxM`。只在**真的变好**时继续推（上一子步推过而间隙没变小 ⇒ 冻结）：目标可能
+   *   已到可达域边界，再推手也不动，积分器却一直加（地面抬升实测跑到 +12.7cm）。
+   * · 收：间隙 > `releaseM` 才把偏移往回收（施密特触发，中间不动 ⇒ 不抖）。
+   * · 肘位让位（`updateAnchoredRelief`）只动偏角、不动目标，两者互不覆盖。
+   */
+  private updateAnchorPush(): void {
+    if (!this.cfg.meshContact || !this.cfg.anchorPush) return
+    const sc = this.refreshSelfContact()
+    if (sc === null) return
+    for (const side of ['Left', 'Right'] as const) {
+      const cur = this.anchorOffsets[side]
+      const anchored = this.targets.effectors[side === 'Left' ? 'handL' : 'handR']?.anchor !== undefined
+      if (!anchored) {
+        if (cur.lengthSq() > 1e-12) { cur.set(0, 0, 0); this.stateMoved = true }
+        this.anchorPushGap[side] = undefined
+        this.anchorPushMoved[side] = false
+        continue
+      }
+      const shoulder = this.host.boneAt(side === 'Left' ? BONE.armL : BONE.armR)
+      const g = sc.armGap(side, (verts) => this.meshSkin(verts), shoulder, { classes: ['hand', 'fore'] })
+      const prev = this.anchorPushGap[side]
+      const moved = this.anchorPushMoved[side]
+      this.anchorPushGap[side] = g.outward === null ? undefined : g.gap
+      this.anchorPushMoved[side] = false
+      const len = cur.length()
+      if (g.outward === null || g.gap >= -ANCHOR_PUSH.enterM) {
+        // 不陷：间隙够大才把偏移往回收一点（手悬在面上方太多）。
+        if (g.gap > ANCHOR_PUSH.releaseM && len > 1e-6) {
+          const next = Math.max(0, len - ANCHOR_PUSH.maxReleaseM)
+          cur.setLength(next)
+          this.anchorPushMoved[side] = true
+          this.stateMoved = true
+        }
+        continue
+      }
+      if (this.substepCount < ANCHOR_PUSH.warmup) continue
+      // 只在真的变好时继续推：上一子步推过而间隙没变小 ⇒ 冻结（目标够不着时就是这样）。
+      if (moved && prev !== undefined && g.gap >= prev - 1e-5) continue
+      const step = Math.min(ANCHOR_PUSH.maxStepM, ANCHOR_PUSH.gain * (-g.gap - ANCHOR_PUSH.targetM))
+      if (step < ANCHOR_PUSH.minStepM || len >= ANCHOR_PUSH.maxM) continue
+      cur.addScaledVector(g.outward, step)
+      if (cur.length() > ANCHOR_PUSH.maxM) cur.setLength(ANCHOR_PUSH.maxM)
+      this.anchorPushMoved[side] = true
+      this.stateMoved = true
+    }
+  }
+
+  private commitSwivel(side: 'Left' | 'Right', cur: number, pickAng: number): number {
     const budget = this.armSwivelBudget[side]
     const delta = THREE.MathUtils.clamp(pickAng - cur, -budget, budget)
     if (Math.abs(delta) > 1e-9) {
@@ -1790,7 +2731,7 @@ export class PoseSolver {
         && dir !== this.armSwivelLastDir[side]
         && this.substepCount - this.armSwivelSwitchedAt[side] < ARM_SWIVEL_FLIP_WINDOW
       ) {
-        return at(this.armSwivel[side])
+        return this.armSwivel[side]
       }
       this.armSwivelBudget[side] = budget - Math.abs(delta)
       this.armSwivel[side] = cur + delta
@@ -1798,7 +2739,7 @@ export class PoseSolver {
       this.armSwivelSwitchedAt[side] = this.substepCount
       this.stateMoved = true
     }
-    return at(this.armSwivel[side])
+    return this.armSwivel[side]
   }
 
   /**
@@ -1847,6 +2788,7 @@ export class PoseSolver {
     const lateral = side === 'Left' ? 1 : -1
     const cloud = this.host.cloud()
     const current = this.poleChoice[side]
+    if (this.poleSwitchCount[side] >= POLE_MAX_SWITCHES) return current.clone()
     // 候选打分保持**原口径**（上臂中 / 肘 / 前臂中，轴到躯干面，不减手臂半径）：
     // 候选表是「挑一个不离身体太近的肘位」，用半径口径会把贴近身体的合法肘位全
     // 判成穿模、把手臂整体推离身体（实测手反而按新的前臂方向扎进躯干 96mm）✗。
@@ -1953,10 +2895,12 @@ export class PoseSolver {
   ): THREE.Vector3 {
     const id: EndEffectorId = side === 'Left' ? 'handL' : 'handR'
     const p = this.particles.get(id)
-    const base = p?.upperDir != null ? p.upperDir.clone() : this.poleChoice[side].clone()
+    const base = p?.upperDir != null
+      ? p.upperDir.clone()
+      : (this.anchorRelief[side].pole ?? this.poleChoice[side]).clone()
     if (!this.cfg.armContact) return base
-    // 与 armPole 同口径：锚定手不参与肘位让路
-    if (this.targets.effectors[id]?.anchor !== undefined) return base
+    // 锚定手同样带偏角：锚定手的肘位让位（`updateAnchoredRelief`）也是绕
+    // 「肩→腕」轴的偏角，手系的估算必须与实际摆位同一条链。
     const axis = target.clone().sub(chain.shoulderPos)
     if (axis.lengthSq() < 1e-10) return base
     return base.applyAxisAngle(axis.normalize(), this.armSwivel[side])
@@ -1989,6 +2933,93 @@ export class PoseSolver {
   /**
    * 语义锚点随体段移动 → 每子步刷新一次目标（体段的轴随姿势变 ✓）。
    */
+  /**
+   * 静态力矩上限（issue 010 Phase 3 余项）：撑不住的悬空手臂塌到撑得住的角度。
+   *
+   * 物理：手臂绕肩悬空时，重力矩 = 链质量 × g × 链质心到肩的**水平**力臂。力量不够（弱体质、
+   * 或者手臂太重）就撑不住，手臂绕肩在「链质心与竖直方向」这个竖直面里朝下转，直到水平力臂
+   * 缩到 τ_max / (M·g)。
+   *
+   * 为什么不是速率限制：Phase 3a 的「每子步最大角位移」实测会破坏求解（骨位滞后于 IK，
+   * 肘位解析 / 收回触发器 / 链节投影这些离散状态机在两个解之间来回翻，case-6 永不落定）。
+   *
+   * 做法（累积角 + 比例修正，规范复位时清空）：
+   *   · 每子步按上一子步的骨位量一次力臂：撑不住就得到「还差多少角度」Δ（朝下转为正）；
+   *     塌过头（力臂小于上限的九成）就朝撑得住的边界退一半；
+   *   · 累积角 angle += clamp(Δ, ±20°)，再把目标绕肩转 angle（不低于 0）。
+   *   · 不能「每子步把 Δ 直接作用在目标上」：那样收敛到**一半**（实测 T-pose 只塌了 182mm，
+   *     利用率停在 1.40）。
+   *   · 撑得住的角度是两头（垂在身侧、举过头），举过头的手臂不算「撑不住」。
+   *
+   * 只管两件事，其余照旧：
+   *   · 只管**悬空的**手臂：锚定在面上的手（手搭大腿、扶桌）由那个面托着，不塌；
+   *   · 只管**肩**的整条链；肘单独超限、腿（静态姿势里腿几乎总是由地面托着）与脊柱前屈超限
+   *     仍只由 `debugEffort()` 如实报告。
+   *
+   * @param goal 末端目标（就地修改）
+   * @param anchored 末端是否锚定在某个面上（锚定 = 有支撑，不塌）
+   */
+  private applyStrengthLimit(id: EndEffectorId, goal: THREE.Vector3, anchored: boolean): void {
+    if (id !== 'handL' && id !== 'handR') return
+    if (anchored) { this.strengthSag.delete(id); return }
+    const mass = this.host.bodyMass()
+    if (mass === null) return
+    const joint: JointName = id === 'handL' ? 'shoulderL' : 'shoulderR'
+    const key = JOINT_TORQUE_KEY[joint]
+    const chain = JOINT_CHAIN[joint]
+    if (key === undefined || chain === undefined) return
+    const p = this.host.boneAt(JOINT_BONES[joint])
+    let st = this.strengthSag.get(id)
+    if (st !== undefined && st.angle > 0) goal.sub(p).applyAxisAngle(st.axis, st.angle).add(p)
+    const c = new THREE.Vector3()
+    let total = 0
+    for (const segName of chain) {
+      const def = MASS_SEGMENTS.find((d) => d.name === segName)
+      const seg = mass.segments.find((sg) => sg.name === segName)
+      if (def === undefined || seg === undefined) continue
+      const mid = this.host.boneAt(def.aBone).clone().add(this.host.boneAt(def.bBone)).multiplyScalar(0.5)
+      c.addScaledVector(mid, seg.mass)
+      total += seg.mass
+    }
+    if (total <= 0) return
+    c.multiplyScalar(1 / total)
+    const dx = c.x - p.x
+    const dy = c.y - p.y
+    const dz = c.z - p.z
+    const lever = Math.hypot(dx, dz)
+    const len = Math.hypot(lever, dy)
+    if (len < 1e-6 || lever < 1e-6) return
+    const leverMax = this.capability().torque[key] / (total * this.cfg.gravity)
+    // φ = 链质心方向与「竖直朝下」的夹角。sin φ = 力臂 / 链长 有两个解：撑得住的角度是
+    // **两头** [0, φ_lo] ∪ [φ_hi, π]（手臂垂在身侧 φ_lo 以内，或举过头 φ_hi 以外），
+    // 中间那段（φ_lo < φ < φ_hi）才是撑不住的。举过头的弱体质手臂不该被当成「撑不住」
+    // 往下拉（第一版没分两头，实测 100 组里 44 组姿势变了、22 组不落定，而它们的力矩
+    // 利用率全都不到 0.2）。
+    // 余量 ≥ 链长（怎么举都撑得住）时 Δ 恒为 0。
+    let delta = 0
+    if (leverMax < len) {
+      const phi = Math.atan2(lever, -dy)
+      const phiLo = Math.asin(Math.min(1, leverMax / len))
+      const phiHi = Math.PI - phiLo
+      if (lever > leverMax) {
+        // 撑不住：转到**最近的**撑得住角度（正角 = 朝下转；举过头那侧是往上转）
+        delta = phi < Math.PI / 2 ? phi - phiLo : phi - phiHi
+      } else if (lever < leverMax * 0.9 && st !== undefined && st.angle > 0) {
+        // 塌过头了（目标变低 / 换了目标）：朝最近的边界退一半，不越过（不留极限环）
+        delta = (phi < Math.PI / 2 ? -(phiLo - phi) : phi - phiHi) * 0.5
+      }
+    }
+    delta = THREE.MathUtils.clamp(delta, -STRENGTH_SAG_MAX_RAD, STRENGTH_SAG_MAX_RAD)
+    if (st === undefined) {
+      if (Math.abs(delta) < 1e-9) return
+      st = { angle: 0, axis: new THREE.Vector3(dz / lever, 0, -dx / lever) }
+      this.strengthSag.set(id, st)
+    }
+    // 绕「水平且垂直于力臂」的轴转：轴 = (h.z, 0, −h.x)，h = 力臂方向；正角把 h 转向朝下
+    st.axis.set(dz / lever, 0, -dx / lever)
+    st.angle = Math.max(0, st.angle + delta)
+  }
+
   private refreshGoals(): void {
     for (const [id, p] of this.particles) {
       const t = this.targets.effectors[id]
@@ -2044,6 +3075,11 @@ export class PoseSolver {
             goal.add(mtv)
           }
         }
+        // 锚定手的网格外推偏移（`updateAnchorPush`；锚定目标不做体积投影，偏移直接叠加）
+        if (anchored && (id === 'handL' || id === 'handR')) {
+          const aoff = this.anchorOffsets[id === 'handL' ? 'Left' : 'Right']
+          if (aoff.lengthSq() > 1e-12) goal.add(aoff)
+        }
         // 链节投影持久偏移（在投影**之后**叠加：偏移方向朝体外，不会被投影抵消）
         const off = this.chainOffsets.get(id)
         if (off !== undefined && off.lengthSq() > 1e-12) goal.add(off)
@@ -2053,6 +3089,9 @@ export class PoseSolver {
         // 腿间接触修正的持久偏移（只对脚：两条腿不能互相穿过）
         const loff = this.legContactOffsets.get(id)
         if (loff !== undefined && loff.lengthSq() > 1e-12) goal.add(loff)
+        // 静态力矩上限（issue 010 Phase 3 余项）：撑不住的悬空肢体塌到撑得住的角度。
+        // 放在最后：绕近端关节转不改变到关节的距离，可达域不会被破坏。
+        if (this.cfg.strengthLimit) this.applyStrengthLimit(id, goal, anchored)
         p.goal.copy(goal)
       }
       // 朝向**无条件**刷新（含置空）：目标从「带朝向」换成「只有位置」时，
@@ -2103,11 +3142,17 @@ export class PoseSolver {
     // 抬升量跟着翻 ⇒ 右踝 3 周期极限环、永不落定（实测 biomech fuzz 随机体型一例）✗。
     // 4mm 死区把这条反馈整段掐掉：残余入地 ≤ 4mm（fuzz 门禁 −20mm，余量够）✓。
     const improving = prevDig === undefined || dig < prevDig
-    const next = Math.abs(dig) < GROUND_LIFT.deadbandM
+    // 离地时**放回**抬升量要有余量（施密特）：脚离地 4~10mm 时不放。实测 case-21：腿近乎
+    // 伸直（目标挪 1mm、脚的最低点挪 9mm，且响应不连续 —— 抬 0.8mm 脚离地 3.4~7.5mm、
+    // 放掉脚入地 6.5mm，中间没有落在死区里的抬升量），旧的「离地 4mm 就放」让抬升量在
+    // 0 ↔ 1.6mm 之间每 7 子步翻一轮、永不落定。试过两种修法（每翻一次步长减半 / 翻时取
+    // 中点），前者跨次求解残留状态、片段回放的「同 t 可复现」门禁红，后者在这个不连续的
+    // 响应上照样翻。留 10mm 余量后停在「脚离地几毫米」这一支：不穿地是物理上更该选的一支。
+    const release = dig <= -GROUND_LIFT.releaseM
+    const candidate = Math.abs(dig) < GROUND_LIFT.deadbandM || !improving || (dig < 0 && !release)
       ? prev
-      : improving
-        ? Math.min(GROUND_LIFT.maxM, Math.max(0, prev + dig * GROUND_LIFT.gain))
-        : prev
+      : Math.min(GROUND_LIFT.maxM, Math.max(0, prev + dig * GROUND_LIFT.gain))
+    const next = candidate
     this.groundLift.set(id, next)
     this.groundDig.set(id, dig)
     goal.y += next
@@ -2627,17 +3672,13 @@ export class PoseSolver {
    * （恒定位移 → 恒定速度）永远差一点；粒子层删除后这条判据只剩余关节与根位两项。
    */
   private updateSettled(): void {
-    let maxJointDelta = 0
-    for (const [j, r] of Object.entries(this.currentJoints)) {
-      const prev = this.prevJoints[j]
-      if (prev === undefined) { maxJointDelta = Infinity; break }
-      const d = Math.max(Math.abs(r.x - prev.x), Math.abs(r.y - prev.y), Math.abs(r.z - prev.z))
-      if (d > maxJointDelta) maxJointDelta = d
-    }
+    let maxJointDelta = this.jointDelta()
     this.prevJoints = JSON.parse(JSON.stringify(this.currentJoints)) as JointRotations
     // 根位还在被平衡投影 / 接触修正挪（> 0.1mm/子步）就不算落定：关节表可以不动，骨盆在动
     if (this.balanceMoved > 1e-4 || this.contactMoved > 1e-4) maxJointDelta = Infinity
-    if (this.stateMoved || this.movedByM > 2e-4) maxJointDelta = Infinity
+    const restMoved = this.stateMoved || this.movedByM > 2e-4 || this.balanceMoved > 1e-4 || this.contactMoved > 1e-4
+    this.poseChanged = restMoved || this.trunkMoved
+    if (this.poseChanged) maxJointDelta = Infinity
     this.isSettled = maxJointDelta < this.cfg.settleJointDelta
   }
 
@@ -2820,7 +3861,16 @@ export class PoseSolver {
       // 缺省朝向推导「自然手」：指尖沿前臂方向延伸（腕不折）+ 掌心朝体侧
       //（手臂垂下时掌心贴大腿 ✓）。目标给了 forward/normal 就按它摆 ✓。
       const foreDir = tmpA.subVectors(target, ik.elbowPos).normalize()
-      const forward = p.forward !== null ? p.forward.clone() : foreDir.clone()
+      const handId = side === 'Left' ? 'handL' : 'handR'
+      const anchored = this.targets.effectors[handId]?.anchor !== undefined
+      // 锚定手的手朝向不跟肘位让位走（issue 010 Phase 3）：手搭在面上时朝向由面决定，
+      // 肘绕「肩→腕」轴让开之后，腕在解剖限度内把手摆回基准肘位下的朝向 —— 否则肘一
+      // 让位手就跟着前臂拧进锚点体段（实测 36 组门禁 case-26：手入大腿 2.7 → 23.7mm）。
+      const forward = p.forward !== null
+        ? p.forward.clone()
+        : anchored && this.armSwivel[side] !== 0
+          ? this.anchoredHandForward(side, chain, target)
+          : foreDir.clone()
       const normal = p.normal !== null ? p.normal.clone() : this.inwardPalmDir(shoulderPos, side)
       const flexClamped = clampWristPose(forward, foreDir, normal)
       // 指尖别戳进身体：前臂指向身体时（跨中线够东西 / 手按在体表），指尖沿前臂
@@ -2828,8 +3878,6 @@ export class PoseSolver {
       // 修法：把指尖点查一遍碰撞，戳进去就把 forward 沿「朝外」方向旋出（腕背伸，
       // 真实的手按在面上时指尖是顺着面滑的）。总偏角封顶 70°（腕背伸的解剖极限），
       // 残余的穿深由接触约束兜住（比腕折 90° 好看）。
-      const handId = side === 'Left' ? 'handL' : 'handR'
-      const anchored = this.targets.effectors[handId]?.anchor !== undefined
       // 指尖避让上限：锚定手 70°（贴面指尖顺面滑）；自由手 26° 封顶（爪形手修复，
       // 残余碰撞由接触约束推手，不折腕 ✓）
       const fingersOut = this.keepFingersOut(target, flexClamped, normal, handId, anchored ? 1.22 : 0.45)
@@ -2989,18 +4037,55 @@ export class PoseSolver {
           joints[aJoint] = { x: (pitch * Math.PI) / 180, y: 0, z: 0 }
         }
       }
+      // 趾关节（MTP，issue 010 Phase 2）：脚跟抬起而前脚掌还在支撑面上时，趾留在面上。
+      //
+      // 规则（确定性）：踝按「脚掌贴地」规则解时脚本来就是平的，趾不动；给了 `pitchDeg`
+      // 或足部朝向时，看上一子步的姿势里**趾放平**（跟着足骨走）时趾的最低点：离支撑面
+      // 1.5cm 以内就算「趾在面上」（已经在面上之后要离面超过 2.1cm 才算离开），把足底法向
+      // 相对竖直朝前倒的角度（= 脚尖朝下多少）整个交给趾关节背屈，夹在量程里。
+      // 骨位滞后一子步，与链节投影同口径。
+      {
+        const tJoint = side === 'Left' ? 'toesL' : 'toesR'
+        let toeX = 0
+        const flatByRule = !this.cfg.toeJoint || (t?.pitchDeg === undefined && footTarget?.forward == null)
+        const r = joints[aJoint]
+        if (!flatByRule && r !== undefined && this.toesInContact(side === 'Left' ? 'footL' : 'footR')) {
+          // 只管平地（斜面 / 盒面上的脚趾跟着脚走）
+          if (this.supportNormalAt(target).y > 0.9999) {
+            const qFoot = parentQuat.clone().multiply(ik.shoulderLocal).multiply(ik.elbowLocal).multiply(
+              new THREE.Quaternion().setFromEuler(new THREE.Euler(r.x, r.y, r.z * zSign, 'XYZ')),
+            )
+            // 足底法向（绑定姿态朝下）转到世界系：绕横轴正转（脚尖朝下）时它朝**后**倒
+            // （(0, −cosθ, −sinθ)）⇒ 脚尖朝下多少 = atan2(−sole.z, −sole.y)。
+            const sole = new THREE.Vector3(0, -1, 0).applyQuaternion(qFoot)
+            // 只管足底大致朝下的脚（跪坐时足底朝上，趾跟着脚走）。
+            if (sole.y < -0.3) {
+              const toeDown = Math.atan2(-sole.z, -sole.y)
+              // 关节表 x 正 = 趾相对足底下扣（与踝同号），背屈取负
+              toeX = -THREE.MathUtils.clamp(toeDown, -TOE_JOINT.plantarMaxRad, TOE_JOINT.dorsiMaxRad)
+            }
+          }
+        }
+        joints[tJoint] = { x: toeX, y: 0, z: 0 }
+      }
     }
 
-    // 脊柱：头部目标 → 胸口朝向（按比例分配到 spine / chest / neck）
-    if (this.targets.head !== undefined) {
-      const pelvis = this.host.boneAt('mixamorigHips')
-      const dir = tmpA.set(this.targets.head.x, this.targets.head.y, this.targets.head.z).sub(pelvis).normalize()
-      // 与世界竖直的夹角 = 前倾角（正值 = 前倾 ✓，与 poses.ts 的 spine.x 语义一致）
-      const pitch = Math.atan2(dir.z, Math.max(1e-6, dir.y))
-      const share = 0.4
-      joints.spine = { x: pitch * share, y: 0, z: 0 }
-      joints.chest = { x: pitch * share, y: 0, z: 0 }
-      joints.neck = { x: pitch * (1 - share * 2), y: 0, z: 0 }
+    // 脊柱：头部目标 → 胸口朝向（按比例分配到 spine / chest / neck）；让位量叠在基准角上。
+    // 没有头部目标且让位量为零时**不写**（沿用旧行为：保留上一子步的关节角）。
+    const yieldActive = this.cfg.trunkYield && (this.trunkYield.roll !== 0 || this.trunkYield.yaw !== 0)
+    if (this.targets.head !== undefined || yieldActive) {
+      const base = this.spineBaseAngles()
+      joints.spine = {
+        x: base.spine.x,
+        y: base.spine.y + this.trunkYield.yaw * 0.5,
+        z: base.spine.z + this.trunkYield.roll * 0.5,
+      }
+      joints.chest = {
+        x: base.chest.x,
+        y: base.chest.y + this.trunkYield.yaw * 0.5,
+        z: base.chest.z + this.trunkYield.roll * 0.5,
+      }
+      joints.neck = { x: base.neck.x, y: base.neck.y, z: base.neck.z }
     }
 
     // 力矩上限（issue 010 Phase 3a）：关节角速度按力量缩放夹住。
@@ -3067,7 +4152,7 @@ export class PoseSolver {
   }
 
   /**
-   * 解剖夹取（Phase 4）：16 关节的局部旋转过 swing-twist 限位。
+   * 解剖夹取（Phase 4）：关节表的局部旋转过 swing-twist 限位。
    *
    * @param joints 就地修改
    */
@@ -3449,6 +4534,65 @@ export class PoseSolver {
   }
 
   /**
+   * 支撑面摩擦读数（issue 010 Phase 3 余项「摩擦」；**只报告，不改姿势**）。
+   *
+   * 静力学里只有重力的姿势，支撑面要提供的合力恒为竖直向上：落在倾角 θ 的面上时，
+   * 法向分量 N = Mg·cos θ、切向分量 T = Mg·sin θ，所以**需要的摩擦系数 = tan θ**，
+   * 与姿势无关（质心在支撑多边形内就站得住，剩下的只取决于坡有多陡）。
+   *   · 平地：0；
+   *   · 单一斜面：tan θ（精确）；
+   *   · 各支撑点不在同一面上（一只脚平地、一只脚斜坡）：静不定，真值在 0 与「最陡那个
+   *     面的 tan θ」之间，要线性规划才算得准，这里给保守上界并标 `mixed`。
+   *
+   * 为什么要这道读数：摩擦是 Phase 3 验收里「斜面可求解」的物理前提。35° 的坡
+   * （tan = 0.70）穿着普通鞋就站不住，求解器却照样给出一个「不穿模、落定」的姿势。
+   * 真正的摩擦约束（接触点切向不滑动）要等全身物理引擎；这里先把判据立起来。
+   */
+  debugFriction(): FrictionReading {
+    const declared = this.targets.support
+    const pts: THREE.Vector3[] = []
+    const on = (id: 'footL' | 'footR' | 'hip' | 'handL' | 'handR'): boolean =>
+      declared === undefined || declared.includes(id)
+    if (on('footL')) pts.push(this.host.boneAt(BONE.footL))
+    if (on('footR')) pts.push(this.host.boneAt(BONE.footR))
+    if (declared !== undefined) {
+      for (const id of ['handL', 'handR'] as const) {
+        if (declared.includes(id)) pts.push(this.host.boneAt(id === 'handL' ? BONE.handL : BONE.handR))
+      }
+    }
+    const root = tmpA.set(this.targets.root.x, this.targets.root.y, this.targets.root.z)
+    if (on('hip')) {
+      for (const c of this.externalColliders) {
+        if (c.rootDrop === undefined) continue
+        if (!colliderFootprintContains(root, c, 0.06)) continue
+        pts.push(new THREE.Vector3(root.x, colliderTopY(c, root.x, root.z), root.z))
+      }
+    }
+    const surfaces = pts.map((p) => {
+      const n = this.supportNormalAt(p).clone()
+      const tilt = Math.acos(THREE.MathUtils.clamp(n.y, -1, 1))
+      // n.y ≤ 0：面朝下或竖直，承不了重
+      const mu = n.y > 1e-6 ? Math.sqrt(Math.max(0, 1 - n.y * n.y)) / n.y : Infinity
+      return { tiltDeg: (tilt * 180) / Math.PI, normal: n, mu }
+    })
+    const mu = surfaces.reduce((acc, sf) => Math.max(acc, sf.mu), 0)
+    let mixed = false
+    for (let i = 0; i < surfaces.length && !mixed; i++) {
+      for (let j = i + 1; j < surfaces.length; j++) {
+        if (surfaces[i]!.normal.angleTo(surfaces[j]!.normal) > (1 * Math.PI) / 180) { mixed = true; break }
+      }
+    }
+    const muLimit = this.cfg.friction
+    return {
+      surfaces: surfaces.map((sf) => ({ tiltDeg: sf.tiltDeg, normal: sf.normal })),
+      mu,
+      mixed,
+      muLimit,
+      feasible: mu <= muLimit,
+    }
+  }
+
+  /**
    * 质心与支撑多边形（Phase 3b）：质心 xz 落在支撑凸包内 = 平衡。
    *
    * 段质量 = 人体测量学占比（Winter 数据），段质心 = 骨对中点（骨架级近似：
@@ -3540,6 +4684,184 @@ export class PoseSolver {
    * 锚定手跳过：锚点语义就是「贴在面上」（gapM 是作者要的间隙），推出去等于把
    * 「手搭大腿」掀起来（同 armPole 里锚定手不参与肘位让路的理由）。
    */
+  /**
+   * 窄相蒙皮：按**当前关节表**蒙皮一批顶点（与探针同一时刻的摆位）。
+   *
+   * 只在窄相要用的时候调：调用方（`updateHandContact` / 之后的链与肘位）已经让宿主
+   * 应用过这一子步的姿势，这里再调一次 `applyPose` 是幂等的。
+   */
+  private meshSkin(verts: number[]): Float32Array {
+    const root = this.rootForPose()
+    const extras = this.currentFingerExtras()
+    const trial = this.host.trialPose
+    return trial !== undefined
+      ? trial(this.currentJoints, root, verts, extras)
+      : this.host.applyPose(this.currentJoints, root, verts, extras)
+  }
+
+  /** 窄相的目标面刷新：躯干 / 头 / 腿的轴端点动过才重建（实测约 3.5ms）。 */
+  private refreshSelfContact(): MeshSelfContact | null {
+    if (this.selfContact === undefined) {
+      this.selfContact = this.cfg.meshContact ? (this.host.selfContact?.() ?? null) : null
+    }
+    const sc = this.selfContact
+    if (sc === null) return null
+    const at = (name: string): THREE.Vector3 => this.host.boneAt(name)
+    const anchors: SelfContactAnchors = {
+      hips: at(BONE.hips), spine3: at(BONE.spine3), neck: at(BONE.neck), headTop: at(BONE.headTop),
+      hipL: at(BONE.upLegL), kneeL: at(BONE.legL), ankleL: at(BONE.footL),
+      hipR: at(BONE.upLegR), kneeR: at(BONE.legR), ankleR: at(BONE.footR),
+    }
+    const prev = this.selfContactAnchors
+    const moved = prev === null
+      || (prev.hips.distanceToSquared(anchors.hips) > 4e-8
+        || prev.spine3.distanceToSquared(anchors.spine3) > 4e-8
+        || prev.neck.distanceToSquared(anchors.neck) > 4e-8
+        || prev.headTop.distanceToSquared(anchors.headTop) > 4e-8
+        || prev.hipL.distanceToSquared(anchors.hipL) > 4e-8
+        || prev.kneeL.distanceToSquared(anchors.kneeL) > 4e-8
+        || prev.ankleL.distanceToSquared(anchors.ankleL) > 4e-8
+        || prev.hipR.distanceToSquared(anchors.hipR) > 4e-8
+        || prev.kneeR.distanceToSquared(anchors.kneeR) > 4e-8
+        || prev.ankleR.distanceToSquared(anchors.ankleR) > 4e-8)
+    if (!this.selfContactReady || moved) {
+      sc.refreshTargets((verts) => this.meshSkin(verts), anchors)
+      this.selfContactAnchors = anchors
+      this.selfContactReady = true
+    }
+    return sc
+  }
+
+  /** 链（上臂 + 前臂）的网格级穿深（宿主给不出窄相时返回 0）。 */
+  private meshChainDepth(id: 'handL' | 'handR'): number {
+    const sc = this.refreshSelfContact()
+    if (sc === null) return 0
+    const side = id === 'handL' ? 'Left' : 'Right'
+    const shoulder = this.host.boneAt(side === 'Left' ? BONE.armL : BONE.armR)
+    return sc.armDepth(side, (verts) => this.meshSkin(verts), shoulder).chain
+  }
+
+
+  /** 链（上臂 + 前臂）的网格级最小间隙（宿主给不出窄相时返回 null）。 */
+  private meshChainGap(id: 'handL' | 'handR'): ArmGap | null {
+    const sc = this.refreshSelfContact()
+    if (sc === null) return null
+    const side = id === 'handL' ? 'Left' : 'Right'
+    const shoulder = this.host.boneAt(side === 'Left' ? BONE.armL : BONE.armR)
+    const g = sc.armGap(side, (verts) => this.meshSkin(verts), shoulder, { classes: ['upper', 'fore'] })
+    return g.outward === null ? null : g
+  }
+
+  /**
+   * 链节投影的网格接管：代理说没穿、网格说链穿进去了，就按网格把**手目标**推出去。
+   *
+   * 与手接触同一套纪律（2026-12-14）：只在代理看不见时接管；推完连续两个子步复查链的
+   * 网格穿深，变差超过 `MESH_CHAIN.worseM` 就把偏移退回推之前的量，并在逐次翻倍的封锁
+   * 期内不再用网格信号。返回 true = 这一子步的链节投影已由网格处理（代理不许再衰减）。
+   *
+   * 接管之后怎么停（实测出来的三条）：
+   *   · **接管期间代理不许衰减**（第一版没有：网格每 6 个子步推一次、代理每子步按 0.85
+   *     衰减，偏移在 5 ~ 11mm 之间来回摆，23 例永不落定）；
+   *   · **改善即收**：推了之后链的网格穿深没有变小就不再推（否则偏移一路加到 15cm 封顶，
+   *     手离意图越来越远，穿深一点没变好）；
+   *   · **试探收回**：穿深回到门槛以内时每次把偏移缩短 1mm，再穿就推回去并停手（与腿间
+   *     接触同一套），找到「刚好不穿」的最小偏移后落定。
+   */
+  private meshChainTakeover(goalId: 'handL' | 'handR', cur: THREE.Vector3): boolean {
+    const st = this.meshChainState.get(goalId)
+    if (st !== undefined && st.pending > 0) {
+      const g = this.meshChainGap(goalId)
+      const now = g === null ? 0 : Math.max(0, -g.gap)
+      if (now > st.depthBefore + MESH_CHAIN.worseM) {
+        const before = cur.clone()
+        if (st.offsetLen < 1e-6) cur.set(0, 0, 0)
+        else cur.setLength(st.offsetLen)
+        this.chainOffsets.set(goalId, cur)
+        this.stateMoved = true
+        const blocks = st.blocks + 1
+        const span = Math.min(this.cfg.maxSubsteps, MESH_CHAIN.blockSubsteps * 2 ** (blocks - 1))
+        this.meshChainState.set(goalId, {
+          ...st, held: false, pending: 0, blocks, blockedUntil: this.substepCount + span,
+        })
+        return true
+      }
+      this.meshChainState.set(goalId, { ...st, pending: st.pending - 1 })
+      return true
+    }
+    if ((st?.blockedUntil ?? 0) > this.substepCount) return false
+    if ((this.substepCount + (goalId === 'handL' ? 0 : 1)) % MESH_CHAIN.everySubsteps !== 0) {
+      return st?.held === true
+    }
+    const g = this.meshChainGap(goalId)
+    const depth = g === null ? 0 : Math.max(0, -g.gap)
+    const base = st ?? {
+      held: false, lastDepth: 0, trial: false, done: false, pending: 0, depthBefore: 0, offsetLen: 0,
+      blockedUntil: 0, blocks: 0,
+    }
+    const push = (amount: number): void => {
+      this.chainPushing.set(goalId, true)
+      const lenBefore = cur.length()
+      cur.addScaledVector(g!.outward!, amount)
+      if (cur.length() > 0.15) cur.setLength(0.15)
+      this.chainOffsets.set(goalId, cur)
+      this.stateMoved = true
+      this.meshChainState.set(goalId, {
+        ...base, held: true, trial: false, lastDepth: depth, depthBefore: depth, offsetLen: lenBefore,
+        pending: MESH_CHAIN.recheckSubsteps,
+      })
+    }
+    if (depth > MESH_CHAIN.enterM) {
+      if (base.trial) {
+        // 试探收回后又穿了：只把刚收掉的量补回去（再多 1mm）然后停手。
+        // ⚠ 不能按穿深全额推回去（实测 case-45 / case-56：每次试探 1mm、穿了就推 6mm，
+        // 偏移在 53 ↔ 59mm 之间每 20 个子步摆一轮，永不落定）。
+        const before = cur.clone()
+        cur.addScaledVector(g!.outward!, MESH_CHAIN.trialPullM * 2)
+        if (cur.length() > 0.15) cur.setLength(0.15)
+        this.chainOffsets.set(goalId, cur)
+        this.stateMoved = true
+        this.meshChainState.set(goalId, { ...base, held: true, trial: false, done: true, pending: 0 })
+        return true
+      }
+      if (base.done || (base.held && depth > base.lastDepth - MESH_CHAIN.improveM)) {
+        // 已停手 / 推了没变好：停手，保持偏移
+        this.meshChainState.set(goalId, { ...base, held: true, trial: false, done: true })
+        return true
+      }
+      push(Math.min(0.03, depth))
+      return true
+    }
+    if (!base.held) {
+      // 网格说没穿、也没接管过：代理照常处理
+      this.meshChainState.set(goalId, { ...base, lastDepth: 0 })
+      return false
+    }
+    // 接管过、现在不穿：试探收回 1mm（收完就停手在最小偏移上）
+    const len = cur.length()
+    if (base.done || len <= 0) {
+      this.meshChainState.set(goalId, { ...base, held: len > 0, done: true })
+      return len > 0
+    }
+    const before = cur.clone()
+    const next = len - MESH_CHAIN.trialPullM
+    if (next < 0.001) cur.set(0, 0, 0)
+    else cur.multiplyScalar(next / len)
+    this.chainOffsets.set(goalId, cur)
+    this.stateMoved = true
+    this.meshChainState.set(goalId, { ...base, held: true, trial: true })
+    return true
+  }
+
+  /** 手的网格级最小间隙（宿主给不出窄相时返回 null ⇒ 走探针 + 代理的旧口径）。 */
+  private meshHandGap(id: 'handL' | 'handR'): ArmGap | null {
+    const sc = this.refreshSelfContact()
+    if (sc === null) return null
+    const side = id === 'handL' ? 'Left' : 'Right'
+    const shoulder = this.host.boneAt(side === 'Left' ? BONE.armL : BONE.armR)
+    const g = sc.armGap(side, (verts) => this.meshSkin(verts), shoulder, { classes: ['hand'] })
+    return g.outward === null ? null : g
+  }
+
   private updateHandContact(): void {
     const pos = this.probePositions
     if (pos === null) return
@@ -3550,13 +4872,44 @@ export class PoseSolver {
       if (this.targets.effectors[id]?.anchor !== undefined) continue
       let deepest = Infinity
       let outward: THREE.Vector3 | null = null
+      let meshPush: { chainBefore: number; offsetLen: number } | null = null
+      // 网格口径（issue 010 Phase 3 前置）：整只手的所有顶点对**真网格**的最小间隙。
+      // 探针 + 代理的旧口径只量掌心与指尖几个点，且代理在肩 / 腋 / 上胸外侧是盲区
+      //（实测 36 组 fuzz：穿进去 > 5mm 的手部顶点里有 523 个代理读数 ≥ 20mm）。
       for (let k = 0; k < range.count; k++) {
         const idx = range.start + k
         const hit = cloud.deepest(tmpB.set(pos[idx * 3], pos[idx * 3 + 1], pos[idx * 3 + 2]))
         if (hit !== null && hit.gap < deepest) { deepest = hit.gap; outward = hit.outward }
       }
+      // 网格只在**代理说没穿**的时候接管：代理看得见的穿模沿用它量出来的外推方向
+      //（2026-12-14 实测：两种信号都报穿模时改用网格方向，case-11 / case-44 的手是
+      // 推出去了，上臂 / 前臂却因此扎进躯干 20.8 / 42.5mm）。
       const cur = this.handContactOffsets.get(id) ?? new THREE.Vector3()
       const pushing = this.handPushing.get(id) === true
+      // 链否决：上一子步推过手 → 这一子步先量链的网格穿深，变差就退回
+      const guard = this.meshHandGuard.get(id)
+      if (guard !== undefined) {
+        const chainNow = this.meshChainDepth(id)
+        if (chainNow > guard.chainBefore + MESH_HAND.chainWorseM) {
+          const before = cur.clone()
+          if (guard.offsetLen < 1e-6) cur.set(0, 0, 0)
+          else cur.setLength(guard.offsetLen)
+          this.handContactOffsets.set(id, cur)
+          this.markOffsetMoved(before, cur)
+          this.meshHandGuard.set(id, { ...guard, blockedUntil: this.substepCount + MESH_HAND.blockSubsteps })
+          continue
+        }
+        this.meshHandGuard.delete(id)
+      }
+      const meshBlocked = (this.meshHandGuard.get(id)?.blockedUntil ?? 0) > this.substepCount
+      const mesh = deepest >= HAND_CONTACT.enterM && !meshBlocked ? this.meshHandGap(id) : null
+      if (mesh === null) this.handMeshGap.delete(id)
+      else this.handMeshGap.set(id, mesh.gap)
+      if (mesh !== null && mesh.gap < deepest) {
+        deepest = mesh.gap
+        outward = mesh.outward
+        meshPush = { chainBefore: this.meshChainDepth(id), offsetLen: cur.length() }
+      }
       const decay = (): void => {
         this.handPushing.set(id, false)
         if (cur.lengthSq() > 1e-10) {
@@ -3578,6 +4931,7 @@ export class PoseSolver {
       if (cur.length() > HAND_CONTACT.maxM) cur.setLength(HAND_CONTACT.maxM)
       this.handContactOffsets.set(id, cur)
       this.markOffsetMoved(before, cur)
+      if (meshPush !== null) this.meshHandGuard.set(id, { ...meshPush, blockedUntil: 0 })
     }
   }
 
@@ -3675,6 +5029,7 @@ export class PoseSolver {
       samples: THREE.Vector3[],
       exclude: (part: string) => boolean,
       goalId: EndEffectorId,
+      isArm = false,
     ): void => {
       if (this.particles.get(goalId) === undefined) return
       let deepest = Infinity
@@ -3700,21 +5055,27 @@ export class PoseSolver {
           this.stateMoved = true
         }
       }
-      if (outward === null || deepest >= CHAIN_PROJECT.releaseM) { decay(); return }
-      if (deepest >= CHAIN_PROJECT.enterM) {
-        // 中间带：正在推就**保持**（不推也不衰减；推的状态下哪怕只剩 0.1mm 的残余
-        // 穿深也不再微调，否则偏移会每子步 ±0.2mm 地摆，肩关节跟着 3 周期微抖、永不
-        // 落定 —— 实测体型 case-4）；没在推就照常衰减 ✓
-        if (!pushing) decay()
+      if (outward !== null && deepest < CHAIN_PROJECT.enterM) {
+        // 穿透：偏移沿外向累积（单步 ≤3cm、总量 ≤15cm）
+        this.chainPushing.set(goalId, true)
+        const step = Math.min(0.03, -deepest)
+        cur.addScaledVector(outward, step)
+        if (cur.length() > MAX_OFFSET) cur.setLength(MAX_OFFSET)
+        this.chainOffsets.set(goalId, cur)
+        this.stateMoved = true
         return
       }
-      // 穿透：偏移沿外向累积（单步 ≤3cm、总量 ≤15cm）
-      this.chainPushing.set(goalId, true)
-      const step = Math.min(0.03, -deepest)
-      cur.addScaledVector(outward, step)
-      if (cur.length() > MAX_OFFSET) cur.setLength(MAX_OFFSET)
-      this.chainOffsets.set(goalId, cur)
-      this.stateMoved = true
+      // 代理说没穿：手臂链再问一次**网格**（代理在肩 / 腋 / 上胸外侧是盲区，实测
+      // 36 组 fuzz 里有 523 个穿进去 > 5mm 的顶点代理读数 ≥ 20mm）。
+      // 锚定手不参与：锚点语义就是「贴在面上」，推手目标等于把搭在腿上的手掀起来
+      //（实测 sit 右手被推离腿面 17.7mm）。
+      const anchoredHand = this.targets.effectors[goalId]?.anchor !== undefined
+      if (isArm && !anchoredHand && (goalId === 'handL' || goalId === 'handR') && this.meshChainTakeover(goalId, cur)) return
+      if (outward === null || deepest >= CHAIN_PROJECT.releaseM) { decay(); return }
+      // 中间带：正在推就**保持**（不推也不衰减；推的状态下哪怕只剩 0.1mm 的残余
+      // 穿深也不再微调，否则偏移会每子步 ±0.2mm 地摆，肩关节跟着 3 周期微抖、永不
+      // 落定 —— 实测体型 case-4）；没在推就照常衰减 ✓
+      if (!pushing) decay()
     }
 
     const armSelfLeg = (side: 'Left' | 'Right'): (part: string) => boolean => {
@@ -3738,6 +5099,7 @@ export class PoseSolver {
           ],
           armSelfLeg(side),
           side === 'Left' ? 'handL' : 'handR',
+          true,
         )
       }
       // 腿链 → 脚 goal

@@ -2,7 +2,7 @@
 type: agent-context
 scope: dsh-image-design/docs/issues
 version: 1.0
-last-updated: 2026-11-20
+last-updated: 2026-12-22
 ---
 
 # AGENTS.md · dsh-image-design/docs/issues
@@ -86,10 +86,7 @@ last-updated: 2026-11-20
 
 ## 活跃 Issue
 
-| # | type | 标题 | status | priority |
-|---|---|---|---|---|
-| 004 | feat | 精确人体素体模型（cm 级测量 + 局部雕刻 + 身体/脸/手全覆盖） | doing | P1 |
-| 009 | refactor | 素体物理仿真度系统重构（球云碰撞 + corrective morph + 全身物理 + 解剖约束） | doing | P1 |
+当前无活跃 Issue。
 
 ## 已完成 Issue
 
@@ -98,6 +95,10 @@ last-updated: 2026-11-20
 | 001 | feat | 图片生成面板（mmx image generate 全能力 + 结果查看对比） | 2026-11-15 |
 | 002 | chore | 产出目录改隐藏目录 .image-design 并从工作区仓库忽略 | 2026-11-15 |
 | 003 | feat | 素体设计参考图（3D 素体 → 姿势 → 机位 → 拍摄 → 生成参考图） | 2026-11-17 |
+| 004 | feat | 精确人体素体模型（cm 级测量 + 局部雕刻 + 身体/脸/手全覆盖） | 2026-12-22 |
 | 005 | feat | 物理驱动的自由姿势系统（目标 + 重力/接触 + IK 求解，支持自由摆动作） | 2026-11-18 |
 | 007 | feat | 顶栏 Tab 改侧栏导航（面板布局重构） | 2026-11-20 |
 | 008 | refactor | 侧栏导航迁移 dsh-ui-cell 复制件（sidebar + sidebar-nav） | 2026-11-20 |
+| 009 | refactor | 素体物理仿真度系统重构（球云碰撞 + corrective morph + 全身物理 + 解剖约束） | 2026-12-22 |
+| 010 | refactor | 素体物理与生物仿真重构（骨架跟随体型 + 解剖运动学 + 全身物理 + 连续动作） | 2026-12-22 |
+| 011 | feat | 全身物理引擎（刚体 + 接触 + 摩擦 + 平衡 + 意图软约束，替换目标空间补丁） | 2026-12-22 |

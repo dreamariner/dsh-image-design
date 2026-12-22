@@ -47,6 +47,10 @@ function stubSkeleton(): THREE.Object3D {
     const leg = mk(`mixamorig${side}Leg`, up, [0, -0.4, 0])
     const foot = mk(`mixamorig${side}Foot`, leg, [0, -0.4, 0])
     mk(`mixamorig${side}ToeBase`, foot, [0, -0.05, 0.15])
+    // 趾关节（21 关节表）：五根趾骨近节挂在足骨下，大脚趾近节是关节主骨
+    const big = mk(`mixamorig${side}ToeBig1`, foot, [0, -0.05, 0.13])
+    mk(`mixamorig${side}ToeBig2`, big, [0, 0, 0.026])
+    for (const t of ['Index', 'Middle', 'Ring', 'Pinky']) mk(`mixamorig${side}Toe${t}1`, foot, [0, -0.05, 0.13])
   }
   return root
 }
@@ -59,7 +63,7 @@ function boneAxis(binding: { bones: Map<string, THREE.Object3D> }, from: string,
 }
 
 describe('骨架装配（rig）', () => {
-  it('16 关节全部有骨骼映射且与关节名一一对应', () => {
+  it('关节表每一项都有骨骼映射且与关节名一一对应', () => {
     expect(Object.keys(JOINT_BONES).sort()).toEqual([...JOINT_NAMES].sort())
     expect(APPLY_ORDER.length).toBe(JOINT_NAMES.length)
     // 父先于子：spine 在 chest 前，chest 在手臂前

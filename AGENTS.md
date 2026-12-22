@@ -40,10 +40,23 @@
 2. **读图链路**（client 展示）：face `readImage(runId, file)` 只认该轮 `run.json`
    `images[].file` allowlist（防路径越界）→ base64 → client 转 blob URL（`urls` 缓存）。
 3. **历史链路**：`listRuns` 只认有 `run.json` 的目录；删除 = 移除整个运行目录。
-4. **素体参考图链路**（issue 003 建，004 重做体型，005 姿势改求解）：client `mannequin/`
+4. **素体参考图链路**（issue 003 建，004 重做体型，005 姿势改求解，010 / 011 换官方骨架与全身物理引擎）：client `mannequin/`
    （body.ts 关节名/骨架语义；poses.ts 8 姿势的静态关节表（005 起只作回归基准）；
    targets.ts 8 预设的**高层意图目标**（按体型换算）；solver.ts 意图 → 物理 + 约束 + IK →
-   关节角；host.ts 运行时与测试共用的几何装配；ik.ts 两骨解析 IK；contact.ts 体段碰撞体；
+   关节角（补丁参考层，`ViewerEnv.solver = 'patch'` 回退用）；engine/ 全身 XPBD 引擎 +
+   EnginePoseSolver（viewer 缺省）；host.ts 运行时与测试共用的几何装配；ik.ts 两骨解析 IK；contact.ts 体段碰撞体
+   （拓扑可预计算复用）；selfcontact.ts 手臂 vs 躯干 / 头 / 腿的**网格级**自碰撞窄相（与
+   审计同口径，issue 010 Phase 3 前置；宿主的 `trialPose` 供求解中途不留痕迹地试摆候选
+   肘位 / 候选脊柱，锚定手的肘位让位 `meshAnchored` 默认开：按**实际**网格读数搜索偏角
+   （摆过去 → 下一个子步量真穿深 → 落定到最好的那个，搜索期间冻结基准 pole），躯干让位
+   `trunkYield` 默认开：候选用真网格试摆打分，只在求解器本来就要宣布落定的那一刻评估，
+   且实际与试摆都看见穿模才动躯干；实际值每子步由安全阀核验，变差就退回到见过的最好
+   让位量并上锁；锚定手的外推 `anchorPush` 默认开：锚点按代理定位而审计按真网格量，手
+   会陷在自己的锚点体段里 5~12mm、前臂还会另外穿过躯干，按真网格的最小间隙（手 + 前臂）
+   把锚定目标沿**穿模点的外推方向**顶出去，累积积分器，只在真的变好时继续推；趾关节
+   `toeJoint` 默认开（issue 010 Phase 2）：脚跟抬起而前脚掌还在支撑面上时，趾绕跖趾关节
+   背屈留在面上，一个关节驱动五根趾近节骨；判据读「趾放平时趾顶点的最低点」，不读当前
+   姿势的趾顶点，否则趾角每子步翻一次永不落定）；
    rig.ts 关节→骨映射 + 级联姿势合成 + lowestSkinnedY 落地；shape3.ts 三层 morph 引擎
    （性别基→胸型→雕刻→测量）；morph.ts 读 morph bin/manifest；measure.ts 1:1 复刻
    MakeHuman 测量求解器；camera.ts 景别×方位×俯仰预设；capture.ts 影棚 + 离屏导出；
@@ -52,14 +65,16 @@
    `src/mannequin-handlers.ts` 落盘 `<outDir>/refs/<refId>/`（ref_001.png + ref.json 钉死
    precise/measured/关节表/意图目标/相机）；读图 `readRefImage` 只认该参考图清单 allowlist。
    `listRefs` 带 absPath（历史参考图跨会话可复用），「用作参考图」把 absPath 追加进生成表单的
-   H3 refImages 并切回生成视图；「回放姿势」按档里的意图重解（旧档无意图则钉关节表）。
-   GLB/morph 资产经 `readAsset` Remote（白名单 3 文件防越界）从包目录下发，client.js
-   不内嵌模型。`shape.ts`（003 解析场引擎）仅为旧档回放分支保留（尚未实现，无运行时消费者）。
+   H3 refImages 并切回生成视图；「回放姿势」按档里的意图重解；换骨前的旧档走
+   `legacyReplayPlan`（有意图按意图重解，无意图映射当前同名预设，未知姿势拒绝），
+   不钉旧关节表。GLB/morph 资产经 `readAsset` Remote（白名单 3 文件防越界）从包目录下发，
+   client.js 不内嵌模型。`shape.ts`（003 解析场引擎）已随 010 删除。
 
 ## 素体资产与骨架纪律（改素体前先读）
 
 - **模型是真人比例的蒙皮人偶**：MakeHuman HM08 基础网格（CC0，`assets/makehuman-base.obj`，
-  按钉死 commit 拉取）+ 自建 28 骨骨架 + 蒙皮权重 → `assets/mannequin-body.glb`；
+  按钉死 commit 拉取）+ 官方 `default.mhskel` 骨架 / `default_weights.mhw` 权重（CC0，
+  含指骨与扭转骨）→ `assets/mannequin-body.glb`；
   morph 资产 = `assets/mannequin-morphs.bin`（稀疏位移：u32 count + (u16 顶点索引 + f32
   dx/dy/dz)×count，184 个 morph ≈3.45MB）+ `assets/mannequin-morphs.json`（manifest：morph 表
   / 21 项测量的顶点环 / baseCm 基准值）。**资产不内联**，运行期经 `readAsset` Remote 下发。
@@ -226,7 +241,7 @@
      离面 2mm」而不是写死世界坐标 → 换体型自动换算。
   ② **物理 + 约束层**：定步长 PBD 子步（重力 → 弹簧回目标 + 阻尼 → 预测 → 身体/地面接触
      投影 + 摩擦 → 速度更新 → 两骨解析 IK），固定 dt=1/120 + 固定子步上限 + 落定早退。
-  ③ **表现层**：输出仍是 `JointRotations`（16 关节欧拉表）→ viewer / ref.json / 门禁测试同构。
+  ③ **表现层**：输出仍是 `JointRotations`（21 关节欧拉表）→ viewer / ref.json / 门禁测试同构。
   · **物理作用在末端目标层，不在骨骼层**：骨骼是运动学链（IK 负责链的形状，肘向与腕旋
     自然）；末端是有质量的粒子（重力压向支撑面、接触推离、摩擦不滑、弹簧连回意图）。
     真刚体引擎会把骨骼变成动力学 ragdoll，与 IK 意图对抗 → 不引入 rapier/cannon。
@@ -308,7 +323,8 @@
 - **归档要存意图，不只存关节表**：`ref.json` 的 `joints` 记**当前实际生效**的（求解器解出来
   的，不是姿势库那张静态表 —— 005 之前记错了：拍下来的是姿势表的数，渲染的是解算的姿势），
   并新增可选 `targets`（意图）。回放：有意图 → 按当前体型重解（同一个意图换个身高仍是
-  站得住的姿势）；旧档没意图 → 钉关节表（逐字节复现），此时求解器要让位（`clearTargets`）。
+  站得住的姿势）；没有版本号的换骨前旧档走 `legacyReplayPlan`：有意图按意图重解，
+  无意图映射当前同名预设，不再直接钉旧骨架关节表。
 - **欧拉不是解剖量**：姿势表里 `elbow.x` 看着像「屈曲」，但欧拉是级联的，肩/肘的 y/z 一旦
   不是 0，x 就不再等于屈曲量（IK 解出的姿势 `elbow.x` 反而是正的，几何上肘却正常弯）。
   解剖门禁要量**几何夹角**（上下臂轴夹角 / 前后臂轴夹角），别看表的 x。同理，IK 解出的
@@ -327,9 +343,8 @@
      gap ≥ 几 mm 就没穿进去；带符号的平面距离在斜面/大倾角面上不可靠。
      实机 8 姿势用 gap 判据测出的数值与离线审计（scripts/audit-pose-clipping.mjs）
      完全一致，两边可互为校验。
-- **003 解析场遗产（仅旧档回放用，暂无运行时消费者）**：`shape.ts` 的 PCHIP 剖面 / 蒙皮软遮罩
-  / 四肢整链一次变换 / 肩宽走上臂横向偏移等纪律，等旧档回放分支落地时再生效；
-  `scripts/check-shape.mjs` 是它的配套量测工具。
+- **003 解析场遗产（已退役）**：`shape.ts` 与 `scripts/check-shape.mjs` 已在 010 删除；
+  旧档回放改走 `legacyReplayPlan`（见 `archive.ts`），不再依赖 PCHIP 剖面 / 胶囊场。
 
 计费红线（mmx-h3-image skill 实证）：接口非幂等，无任何自动重试；客户端超时 ≥ 600 秒；
 `signal` 只拦「尚未发出」段，已发出的生成不响应取消，结果照常进历史。
@@ -382,9 +397,9 @@ pnpm dsh:probe      # 连实例验证本插件装载且 active（pluginInventory
   ⑤ 肘位换位不许立刻换回**刚离开**的那个（翻转窗口 24 子步）：两个候选分数相近时会每子步
   来回翻（实测肩 12.7° / 腕 25.9° 的跳变、求解器永不落定）；「换完保持 N 子步」不行，会把
   该换的也压死（预设穿深与椅子坐姿门禁全挂）；
-  ⑥ 渲染蒙皮走 `ViewerEnv.skinMode`（`'lbs'` 缺省 / `'dqs'` CPU 双四元数）：切 DQS 时**矫正场
-  必须按 DQS 重烘**（LBS 场叠在 DQS 上会过矫，跪坐膝环带鼓 5%），紧身衣壳按姿势后的身体顶点
-  重算；默认开关在 `MannequinView.tsx` 的 `RENDER_SKIN_MODE`，切换要实机目检。
+  ⑥ 渲染蒙皮走 `ViewerEnv.skinMode`（`'dqs'` CPU 双四元数为默认，`'lbs'` 仅回退）：切 DQS 时
+  **矫正场必须按 DQS 重烘**（LBS 场叠在 DQS 上会过矫，跪坐膝环带鼓 5%），紧身衣壳按 DQS 蒙皮
+  同一套骨变换走；默认开关在 `MannequinView.tsx` 的 `RENDER_SKIN_MODE`，切换要实机目检。
 
 - **素体碰撞判据纪律（issue 010 Phase 3b 余项①，2026-12-09）**：
   ① 碰撞云是所有接触判据的底座，**动它必须跑 `tests/proxy-fidelity.spec.ts`**：每段表面偏差
@@ -459,6 +474,45 @@ pnpm dsh:probe      # 连实例验证本插件装载且 active（pluginInventory
   根挪远了腿伸不到 ⇒ 脚被拖着走 ⇒ **支撑多边形跟着根走** ⇒ margin 永不闭合 ⇒ 棘轮。
   已补护栏：根位只许朝「让脚更近」的方向挪（`balanceStepLimit`）。还差一步：**新根位下
   把脚重新钉回地面**（那是一次真实迈步，属 Phase 5 的 ZMP / 捕获点）。
+  ⑰ **骨盆轨迹的 ZMP 动态一致性修正默认关**（`retargetBvh` 的 `zmp.enabled`，2026-12-16）：
+  修正器（`gait.ts` 的 `zmpConsistentCom` + 线性倒立摆格林函数 `spreadLIPM`）与接线都在，
+  实测 walk 片段层落出帧 137 → 75、求解器口径 p10 −127 → −45mm，但剩下的落出全是接触
+  切换帧的加速度尖峰，根位单帧步长被顶到 30.4mm（门限 30.7mm），多轮 run 反而变差。
+  详见 issue 010「量过又撤回」一节。默认路径里只留了「趾还在面上也算支撑」这条判据。
+  ⑱ **静态力矩上限默认关**（`strengthLimit`，2026-12-16）：撑不住的悬空手臂绕肩塌到撑得住的
+  角度（累积角 + 比例修正，规范复位清空）。撑得住的角度是**两头**（垂在身侧、举过头），
+  只认「离竖直朝下多远」会把举过头的手臂当成撑不住往下拉（100 组 fuzz 里 44 组姿势变了、
+  22 组不落定）。实测真实体型下它**是惰性的**（利用率最高 0.161），门禁里要把力矩上限压到
+  标准值的 5%~7% 才触发。详见 issue 010。
+  ⑲ **支撑面摩擦只报告**（`debugFriction()` / `cfg.friction` 缺省 0.6，2026-12-16）：静力学里
+  需要的摩擦系数 = 支撑面倾角的 tan（与姿势无关）。平地 0；15° 坡 0.268、30° 坡 0.577 站得住，
+  35° 坡 0.700 站不住；各支撑点不在同一面上标 `mixed` 给保守上界。真正的摩擦约束（接触点切向
+  不滑动）没进求解，要等全身物理。详见 issue 010。
+  ⑳ **可达域修正的加速度尖峰：斜坡长短与钳制软硬都不是杠杆**（2026-12-16 量过，两条路都
+  撤回，别再试）：walk 的 18 个最大质心加速度尖峰帧全部落在可达域钳制生效的窗口里，而自由
+  轨迹的髋到钉点距离在核心帧里 100% 超出可达半径（1.04~1.16 倍），靠常数基线下沉 + 逐帧钳制
+  兜住。把投影斜坡加长（提前 8/16/24 帧）根位更平滑但 ZMP 全面变差；把硬钳换成 softplus 软膝
+  （2/4/6cm）p10 略好但落出帧与最大加速度都变差。杠杆在「一次支撑里根位被挪动的量」（几厘米，
+  几何必然：步幅 / 腿长 ≈ 1.0，真人约 0.78），要改得动步幅与骨盆起伏。详见 issue 010。
+  ㉑ **可达域圆弧基线默认关**（`retargetBvh` 的 `contact.reachArc`，2026-12-16）：逐帧把髋沉到
+  「绕钉点的圆弧」上（需求 = 髋高 − √(可达半径² − 水平距离²)，按钉点权重缩放、两脚取大），钳制
+  几乎不再动作。实测骨盆轨迹更顺（片段层水平 |a| p90：walk 2.80 → 2.41、run 3.92 → 3.26 m/s²，
+  求解器 ZMP p10 −127 → −110mm / −316 → −261mm），但落出帧没少（161 → 176、74 → 77）：**裕度
+  为负不是加速度尖峰造成的**，下一步该查质心为什么不在支撑脚上方。骨盆起伏形状变了，默认关。
+  门禁 `tests/reach-arc.spec.ts`。详见 issue 010。
+  ㉒ **ZMP 裕度有两个口径，混合口径低估**（2026-12-17 量过）：门禁用的混合口径（求解器质心 +
+  片段层加速度）walk 落出 161/340，一致口径（求解器质心 + 自己的加速度）落出 217/340、p10
+  −180mm。片段层质心与求解器质心水平差 σ 5~11mm（姿势假设与体段质量两套口径各贡献 σ 12~18mm，
+  大部分抵消），所以片段层修正落到求解器上只兑现一半。落出里 69/161 是**横向**出界（侧摆
+  ±3cm 是真人两倍，ZMP 横向摆幅 ≈ 侧摆 × 3.3~3.9），单支撑以纵向为主（支撑末期 ZMP 在脚前 167mm）。
+  侧摆缩放试过，p10 变好但落出帧没少，撤回。详见 issue 010。
+  ㉓ **统一质心口径的件在 `bvh.ts` 的 `applySolvedCom` / `clearSolvedCom`**（2026-12-17）：用
+  求解器落定后的质心轨迹换掉片段层的运动学质心，重算 `comAccel` 写回关键帧（只改判据量，不改
+  姿势；`clearSolvedCom` 逐位还原）。换口径后 `debugZmp()` 就是一致口径（walk 落出 217/340）。
+  片段层的 ZMP 修正在一致口径下只消掉 11 帧（217 → 206）：它按片段层质心解，别指望放大修正量。
+  修正器改吃求解器质心也试过：1 轮有效（walk 217 → 154、run 77 → 54），多轮不单调、根位连续性
+  破门限，撤回（这一环对求解器是开环的）。视口没接（动态平衡只报告，量完画面不变）。门禁
+  `tests/solved-com.spec.ts`。详见 issue 010。
 - **腿的解剖 IK 暂不启用（issue 010 Phase 3c 余项 E，2026-12-10）**：`anatomicalIk`
   缺省仍是 `'arm'`（只有手臂走解剖 IK）。**根因：限位夹取与解剖 IK 的 twist 约定互不相容**
   —— 夹取（`clampJointAnatomy`）按**绑定轴**分解 swing/twist，解剖 IK 却把 twist 绕
@@ -492,7 +546,7 @@ pnpm dsh:probe      # 连实例验证本插件装载且 active（pluginInventory
 
 - **lib 不入库**：构建产物不进 git。gitignore 已按布局锚定（single = `/lib/`，workspace = `packages/*/lib/`）；勿改回裸 `lib/`，那会任意深度匹配误伤 `scripts/lib/` 共享模块，clone 出来的仓 build 直接挂。
 - **发布面不含 src**：`files` 白名单与 `exports` 都不带源码；`./src/*` 是官方 client 包的 monorepo 内约定，独立发行插件无人消费。
-- **DSH 版本锚 `0.3.0-rc.1`**：peerDependencies 范围与 `engines.dsh` 都锚在此，升级时同步 `package.json` 与注释；宿主按 `engines.dsh` 整包拒载，锚不跟上插件就不装载。
+- **DSH 版本锚 `0.3.0-rc.4`**：devDeps 精确钉与根 `package.json` 的 `dshVersion` 锚在此；peerDependencies 范围与 `engines.dsh` 下界保持 `0.3.0-rc.1`（rc.1 到 rc.4 属非破坏升级，范围不收窄），升级时同步 `package.json` 与注释；宿主按 `engines.dsh` 整包拒载，锚不跟上插件就不装载。
 - **依赖决策表**：peer = 外置（宿主供给同一实例，运行期共享）；dependencies = 内联自带；devDependencies = 只许 `import type`。唯一事实源是 `package.json`（`@dreamariner/dsh-ctl/manifest-deps` 派生 tsdown 三件套），源码导入纪律由 `tests/import-guard.spec.ts` 机械执行。
 - **schemastery 双声明**：peer（与宿主共享实例）+ dev（精确钉本仓 typecheck），缺一会装出两份实例。
 - **cordis 只许 `import type { Context }`**：dev 钉版仅服务 typecheck。值导入前必须先把 cordis 升进 peerDependencies，否则 alwaysBundle 会把它内联进产物，运行期出现第二份 cordis 实例（作用域与注册表不跨副本共享，插件静默失灵；教训源自早期插件仓的实测事故（2026-10-22）），导入护栏会拦。

@@ -42,9 +42,20 @@ export const JOINT_BONES: Record<JointName, string> = {
   hipL: BONE.upLegL,
   kneeL: BONE.legL,
   ankleL: BONE.footL,
+  // 趾关节（MTP，issue 010 Phase 2）：五根趾骨的近节都挂在足骨下、各自绕自己的跖趾
+  // 关节转，关节表里只放一个 `toesL` / `toesR`（主骨 = 大脚趾近节，其余见
+  // `JOINT_EXTRA_BONES`）。⚠ 与 `BONE.toeL`（ToeBase，足骨的尾端标记）不是一回事。
+  toesL: 'mixamorigLeftToeBig1',
   hipR: BONE.upLegR,
   kneeR: BONE.legR,
   ankleR: BONE.footR,
+  toesR: 'mixamorigRightToeBig1',
+}
+
+/** 一个关节驱动**多根骨**时的其余骨（issue 010 Phase 2 趾关节）。 */
+export const JOINT_EXTRA_BONES: Partial<Record<JointName, readonly string[]>> = {
+  toesL: ['mixamorigLeftToeIndex1', 'mixamorigLeftToeMiddle1', 'mixamorigLeftToeRing1', 'mixamorigLeftToePinky1'],
+  toesR: ['mixamorigRightToeIndex1', 'mixamorigRightToeMiddle1', 'mixamorigRightToeRing1', 'mixamorigRightToePinky1'],
 }
 
 /** 关节 → 子关节（用于算骨轴与骨长）。 */
@@ -64,8 +75,8 @@ export const APPLY_ORDER: readonly JointName[] = [
   'pelvis', 'spine', 'chest', 'neck', 'head',
   'clavicleL', 'shoulderL', 'elbowL', 'wristL',
   'clavicleR', 'shoulderR', 'elbowR', 'wristR',
-  'hipL', 'kneeL', 'ankleL',
-  'hipR', 'kneeR', 'ankleR',
+  'hipL', 'kneeL', 'ankleL', 'toesL',
+  'hipR', 'kneeR', 'ankleR', 'toesR',
 ]
 
 /** 姿势应用所需的一次性骨架上下文。 */
@@ -76,6 +87,8 @@ export interface RigBinding {  bones: Map<JointName, THREE.Object3D>
   restLocal: Map<JointName, THREE.Vector3>
   /** 骨名 → 场景里的对象（形变 / 长度调整按骨名找）。 */
   byName: Map<string, THREE.Object3D>
+  /** 关节 → 同转的其余骨（`JOINT_EXTRA_BONES`；最小 binding 可以没有）。 */
+  extraBones?: Map<JointName, THREE.Object3D[]>
   /** 角色左手在世界系的方向符号（面朝 +z 时角色左 = +x → 1）。 */
   zSign: number
   /** 骨名 → 绑定姿态世界位置（形变枢轴；按骨名查，不是按关节名）。 */
@@ -209,8 +222,19 @@ export function bindRig(scene: THREE.Object3D): RigBinding {
   const leftShoulder = bones.get('shoulderL')
   const zSign = leftShoulder !== undefined && leftShoulder.getWorldPosition(new THREE.Vector3()).x >= 0 ? 1 : -1
 
+  const extraBones = new Map<JointName, THREE.Object3D[]>()
+  for (const [j, names] of Object.entries(JOINT_EXTRA_BONES) as [JointName, readonly string[]][]) {
+    const list: THREE.Object3D[] = []
+    for (const n of names) {
+      const b = byName.get(n)
+      if (b !== undefined) list.push(b)
+    }
+    if (list.length > 0) extraBones.set(j, list)
+  }
+
   const binding: RigBinding = {
     bones,
+    extraBones,
     restWorld: new Map(),
     restLocal: new Map(),
     byName,
@@ -275,7 +299,7 @@ export function rebindRig(binding: RigBinding, positions: Float32Array): void {
 /**
  * 姿势表之外的应用期附加量（issue 010 Phase 2 增量 4）。
  *
- * 手型不进 19 关节表：手指有 38 根骨，塞进表里会让归档与 UI 的关节表膨胀一倍，
+ * 手型不进 21 关节表：手指有 38 根骨，塞进表里会让归档与 UI 的关节表膨胀一倍，
  * 而手型是**意图**（几种枚举），不是连续求解量。
  */
 export interface PoseExtras {
@@ -294,6 +318,13 @@ export function applyRigPose(binding: RigBinding, table: JointRotations, extras?
     bone.quaternion.copy(q)
     bone.updateMatrix()
     bone.updateWorldMatrix(true, false)
+    // 多骨关节（趾）：同一个局部旋转套到每根骨上（它们同父、绑定朝向相同 ⇒ 各自绕
+    // 自己的关节头转）
+    for (const extra of binding.extraBones?.get(j) ?? []) {
+      extra.quaternion.copy(q)
+      extra.updateMatrix()
+      extra.updateWorldMatrix(true, false)
+    }
   }
   distributeTrunk(binding)
   distributeTwist(binding)

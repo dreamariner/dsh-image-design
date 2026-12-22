@@ -10,9 +10,10 @@
 // 体型信息」（求解器退回 STANDARD_CAPABILITY 与 Winter 占比），只用于对照实验。
 
 import * as THREE from 'three'
-import { JOINT_BONES, applyRigPose, type PoseExtras, type RigBinding } from '../../src/client/mannequin/rig.ts'
+import { JOINT_BONES, JOINT_EXTRA_BONES, applyRigPose, type PoseExtras, type RigBinding } from '../../src/client/mannequin/rig.ts'
 import { JOINT_NAMES, type JointName } from '../../src/client/mannequin/body.ts'
 import { createSolverHost, type MannequinGeometry } from '../../src/client/mannequin/host.ts'
+import { MeshSelfContact } from '../../src/client/mannequin/selfcontact.ts'
 import type { JointRotations } from '../../src/client/mannequin/poses.ts'
 import type { Vec3 } from '../../src/client/mannequin/solver.ts'
 import { computeBodyMass, type BodyMass } from '../../src/client/mannequin/mass.ts'
@@ -72,8 +73,20 @@ export function createSolverHostFixture(fx: RigFixture, body?: SolverHostBody | 
   const boneRestLocal = new Map<string, THREE.Vector3>()
   for (const [name, obj] of fx.byName) boneRestLocal.set(name, obj.position.clone())
   const boneRestQuat = new Map<string, THREE.Quaternion>(fx.bindQuat)
+  // 多骨关节（趾）：与 bindRig 同口径，一个关节驱动五根趾近节骨
+  const extraBones = new Map<JointName, THREE.Object3D[]>()
+  for (const [j, names] of Object.entries(JOINT_EXTRA_BONES) as [JointName, readonly string[]][]) {
+    const list: THREE.Object3D[] = []
+    for (const n of names) {
+      const b = fx.byName.get(n)
+      if (b !== undefined) list.push(b)
+    }
+    if (list.length > 0) extraBones.set(j, list)
+  }
+
   const binding = {
     bones: fx.bones,
+    extraBones,
     zSign,
     restLocal,
     restWorld,
@@ -135,6 +148,9 @@ export function createSolverHostFixture(fx: RigFixture, body?: SolverHostBody | 
     return massCache
   }
 
+  // 网格级自碰撞窄相（issue 010 Phase 3 前置）：拓扑只算一次，跨姿势复用
+  let selfContact: MeshSelfContact | null = null
+
   const geom: MannequinGeometry = {
     boneAt: (name: string) =>
       fx.byName.get(name)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3(),
@@ -182,6 +198,20 @@ export function createSolverHostFixture(fx: RigFixture, body?: SolverHostBody | 
         out[k * 3] = x; out[k * 3 + 1] = y; out[k * 3 + 2] = z
       }
       return out
+    },
+    selfContact: () => {
+      if (selfContact === null) {
+        selfContact = new MeshSelfContact({
+          bindPositions,
+          bindNormals,
+          indices: Uint32Array.from(fx.index),
+          skinIndex: fx.skinIndex.array,
+          skinWeight: fx.skinWeight.array,
+          boneNames: fx.boneList.map((b) => b.name),
+          bodyVertexCount: fx.bodyVertexCount,
+        })
+      }
+      return selfContact
     },
   }
 

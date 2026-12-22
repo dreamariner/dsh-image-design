@@ -3,7 +3,8 @@
 // 为什么要有这一份：`tests/dqs-eval.spec.ts` 量出「DQS 单独 ≈ LBS+矫正」且修掉扭转塌陷，
 // 但把按 LBS 烘焙的矫正场叠在 DQS 上会过矫（跪坐膝 1.054 = 鼓 5%）。运行时切 DQS 之前
 // 必须回答两个问题：
-//   1) 矫正场按 **DQS** 重烘之后，同一套门禁（膝 ≥ 0.90、肘 ≥ 0.95）还守得住吗？
+//   1) 矫正场按 **DQS** 重烘之后，收紧后的环带门禁（膝 / 肘均 ≥ 0.97，issue 009
+//      Phase 2 与 010 Phase 2 的验收线）还守得住吗？
 //   2) 重烘出来的场是不是比 LBS 场小（残余塌陷更少 ⇒ 少动皮肤）？
 // 这两件事都在这里量。运行时切换（viewer 的蒙皮公式）与实机目检是下一步。
 
@@ -110,12 +111,12 @@ function ringRadius(band: number[], center: THREE.Vector3, axis: THREE.Vector3, 
 /** 关节环带定义（与 pose-collapse 同口径：膝 / 肘上方 2–10cm）。 */
 const JOINTS = [
   {
-    id: '膝', gate: 0.90,
+    id: '膝', gate: 0.97,
     center: 'mixamorigLeftLeg', axis: 'mixamorigLeftUpLeg',
     bones: [...thighBones('Left'), ...shinBones('Left')],
   },
   {
-    id: '肘', gate: 0.95,
+    id: '肘', gate: 0.97,
     center: 'mixamorigLeftForeArm', axis: 'mixamorigLeftArm',
     bones: [...upperArmBones('Left'), ...foreArmBones('Left')],
   },

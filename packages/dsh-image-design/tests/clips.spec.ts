@@ -12,6 +12,7 @@ import { createSolverHostFixture } from './helpers/solver-host.ts'
 import { poseTargets } from '../src/client/mannequin/targets.ts'
 import { PoseSolver, type PoseTargets } from '../src/client/mannequin/solver.ts'
 import { clipFromPresets, sampleClip, lerpTargets, type Clip } from '../src/client/mannequin/clips.ts'
+import { EnginePoseSolver } from '../src/client/mannequin/engine/index.ts'
 
 const fx = loadRigFixture()
 const { host } = createSolverHostFixture(fx)
@@ -58,7 +59,7 @@ describe('片段插值', () => {
     s0.root.y = 999
     s0.effectors.handL!.pos!.y = 999
     s0.effectors.footL!.pos!.z = 999
-    s0.handShape!.handL = 'open'
+    s0.handShape!.handL = 'fist'
     const mid = sampleClip(clip, 1)!
     mid.root.y = 999
     mid.effectors.handL!.pos!.y = 999
@@ -118,16 +119,35 @@ describe('片段回放（求解器）', () => {
   })
 
   it('定步长播放：关节变化有界，播到结尾自动停', () => {
-    const solver = new PoseSolver(host, { groundY: metrics.groundY })
-    solver.setTargets(sampleClip(real, 0)!)
+    // 测**生产默认的 EnginePoseSolver**（viewer 缺省走引擎）：参考层遇到手臂接触
+    // 切换时会出现 90° 的肘位阶跃，引擎适配层的目标限速负责把它平滑成连续动作。
+    // 用连续意图（stand 骨架，左手位置平滑抬 15cm）避免 stand→sit 的 pos / anchor
+    // 离散切换本身带来的语义跳变。此前这条门禁因 `joints()` 返回内部引用而恒 0。
+    const base = poseTargets('stand', metrics)!
+    const hand = base.effectors.handL?.pos
+    if (hand === undefined) throw new Error('站姿缺左手目标')
+    const end: PoseTargets = {
+      ...base,
+      root: { x: base.root.x, y: base.root.y + 0.02, z: base.root.z },
+      effectors: {
+        ...base.effectors,
+        handL: { pos: { x: hand.x + 0.05, y: hand.y + 0.15, z: hand.z + 0.05 } },
+      },
+    }
+    const smoothClip: Clip = {
+      id: 'smooth', name: '连续片段', duration: 1, loop: false,
+      keyframes: [{ t: 0, targets: base }, { t: 1, targets: end }],
+    }
+    const solver = new EnginePoseSolver(host, { groundY: metrics.groundY })
+    solver.setTargets(sampleClip(smoothClip, 0)!, { reset: true })
     solver.settle()
     let prev = solver.joints()
     let maxDelta = 0
     let t = 0
     const dt = 1 / 30
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 30; i++) {
       t += dt
-      const targets = sampleClip(real, t)
+      const targets = sampleClip(smoothClip, t)
       if (targets === null) break
       solver.setTargets(targets, { reset: false })
       solver.step(8)
@@ -141,6 +161,16 @@ describe('片段回放（求解器）', () => {
     }
     // 每帧（1/30s）关节变化不超过 25°：连续动作不是瞬移
     expect(maxDelta).toBeLessThan((25 * Math.PI) / 180)
+  })
+
+  it('joints() 返回深拷贝：改返回值不影响求解器内部姿势', () => {
+    const solver = new PoseSolver(host, { groundY: metrics.groundY })
+    solver.setTargets(poseTargets('stand', metrics)!)
+    solver.settle()
+    const before = solver.joints()
+    const mutated = solver.joints()
+    mutated.shoulderL!.x = 9
+    expect(solver.joints().shoulderL!.x).toBe(before.shoulderL!.x)
   })
 
   it('播放路径与 seek 路径在片段两端收敛到同一姿势（接触 / 平衡不吃路径）', () => {

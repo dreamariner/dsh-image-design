@@ -22,6 +22,7 @@ import { parseMorphAssets, type MorphAssets } from '../src/client/mannequin/morp
 import { applyPreciseShape, DEFAULT_BREAST, DEFAULT_MACRO, type PreciseBodyParams } from '../src/client/mannequin/shape3.ts'
 import { poseTargets, type BodyMetrics } from '../src/client/mannequin/targets.ts'
 import { PoseSolver } from '../src/client/mannequin/solver.ts'
+import { EnginePoseSolver } from '../src/client/mannequin/engine/index.ts'
 import { createSolverHostFixture } from './helpers/solver-host.ts'
 import { computeBodyMass } from '../src/client/mannequin/mass.ts'
 import { computeCapability, STANDARD_CAPABILITY } from '../src/client/mannequin/capability.ts'
@@ -288,7 +289,7 @@ describe('viewer 链路 vs 夹具链路对拍', () => {
       heightM: p.height / 100,
       waistCircCm: viewer.previewMeasurements()['waist-circ'] ?? 78,
     })
-    const solver = new PoseSolver(host, { groundY: metrics.groundY })
+    const solver = new EnginePoseSolver(host, { groundY: metrics.groundY })
     const targets = poseTargets('sit', metrics)
     expect(targets).not.toBeNull()
     solver.setTargets(targets!, { reset: true })

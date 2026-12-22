@@ -313,9 +313,11 @@ const CHILD_BONE: Record<JointName, string> = {
   hipL: JOINT_BONES[JOINT_CHILD.hipL!],
   kneeL: JOINT_BONES[JOINT_CHILD.kneeL!],
   ankleL: BONE.toeL,
+  toesL: 'mixamorigLeftToeBig2',
   hipR: JOINT_BONES[JOINT_CHILD.hipR!],
   kneeR: JOINT_BONES[JOINT_CHILD.kneeR!],
   ankleR: BONE.toeR,
+  toesR: 'mixamorigRightToeBig2',
 }
 
 /** solver 的 childAxisOf 只认 JOINT_CHILD + 腕/踝特例，脊柱/颈/头没有子关节 → 不夹取。 */

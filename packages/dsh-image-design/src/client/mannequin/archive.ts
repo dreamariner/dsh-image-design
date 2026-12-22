@@ -7,7 +7,7 @@
 // 值从 contract.ts 直接取（公开的 ./types 子路径只做类型转发，不带值导出）
 import { REF_SCHEMA_VERSION } from '../../contract.ts'
 import type { RefPoseTarget, RefPoseTargets, RefShotRecord } from '@dreamariner/dsh-image-design/types'
-import { normalizePose } from './poses.ts'
+import { normalizePose, POSES } from './poses.ts'
 import type { EndEffectorId, EndEffectorTarget, PoseTargets } from './solver.ts'
 
 /** 四个末端（wire 形状的 key 就是这些）。 */
@@ -103,4 +103,40 @@ export function migrateRefRecord(record: RefShotRecord): RefShotRecord {
     schemaVersion: REF_SCHEMA_VERSION,
     joints: normalizePose(record.joints as Record<string, { x: number; y: number; z: number }>),
   }
+}
+
+/**
+ * 旧骨架档（换骨之前拍的）：**没有 `schemaVersion` 字段**。
+ *
+ * 版本号、`migrateRefRecord` 与换官方骨架（`assets/mannequin-body.glb`）是同一次提交
+ * （1552186）进来的，所以「没有版本号」正好等于「换骨前」。这类档的关节表**不能**钉进
+ * 当前骨架：旧自建 28 骨的绑定姿态手臂外展 43° + 前倾 23°，官方骨架的绑定姿态不同，
+ * 同一张世界轴欧拉表在新骨架上是另一个姿势。
+ *
+ * 实测本机 11 份旧档（`tests/legacy-archive.spec.ts` 钉住其中两份）：a-pose 双手比当前库
+ * 高 21cm；sit 钉出来是站着的；kneel 腿没折（6 个关节摆角超限、2 处过伸）。
+ * 旧档的**图片**照常可读（当生成参考图不受影响）；回放姿势不直接钉旧关节表，而是走
+ * `legacyReplayPlan`：有意图按意图重解，无意图按同名姿势映射当前预设。
+ */
+export function isLegacyRefRecord(record: RefShotRecord): boolean {
+  return record.schemaVersion === undefined
+}
+
+/** 旧档回放计划：绝不直接使用换骨前的关节表。 */
+export type LegacyReplayPlan =
+  | { kind: 'targets'; targets: PoseTargets }
+  | { kind: 'preset'; poseId: string }
+
+/**
+ * 旧骨架档怎么回放（issue 004 旧档可读）：
+ *   1) 档里有意图（005 之后拍的）→ 按当前求解器重解（与新旧骨架无关）；
+ *   2) 没有意图但 poseId 在当前姿势库 → 用当前同名预设（旧表里含旧约定下已废弃的错姿势，
+ *      例如旧 kneel 的反折膝角；同名预设是修正后的等价姿势）；
+ *   3) 两者都没有 → 返回 null，调用方明确拒绝，不静默出错误姿势。
+ */
+export function legacyReplayPlan(record: RefShotRecord): LegacyReplayPlan | null {
+  const targets = fromRefTargets(record.targets)
+  if (targets !== null) return { kind: 'targets', targets }
+  if (POSES.some((p) => p.id === record.poseId)) return { kind: 'preset', poseId: record.poseId }
+  return null
 }

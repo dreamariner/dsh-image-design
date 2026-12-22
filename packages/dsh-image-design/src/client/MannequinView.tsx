@@ -18,7 +18,7 @@ import { POSES } from './mannequin/poses.ts'
 import { type ShotKind } from './mannequin/camera.ts'
 import { CAPTURE_LENGTHS, CAPTURE_RATIOS, type CaptureLength, type CaptureRatio } from './mannequin/capture.ts'
 import { createViewer, type Viewer, type ViewerAssets, BODY_GLB_FILE, MORPH_BIN_FILE, MORPH_MANIFEST_FILE } from './mannequin/viewer.ts'
-import { fromRefTargets, migrateRefRecord, toRefTargets } from './mannequin/archive.ts'
+import { fromRefTargets, isLegacyRefRecord, legacyReplayPlan, migrateRefRecord, toRefTargets } from './mannequin/archive.ts'
 import { applySemanticAction, SEMANTIC_ACTION_LABELS, type SemanticActionId } from './mannequin/targets.ts'
 import type { MorphManifest } from './mannequin/morph.ts'
 import { normalizeMacro, type PreciseBodyParams, type RaceMix } from './mannequin/shape3.ts'
@@ -43,6 +43,18 @@ const REF_KEY = (refId: string, file: string): string => `${refId}/${file}`
  * 真机上的最终观感（紧身衣壳边缘、拍摄成像）仍建议实机再看一眼；回退只需改回 `'lbs'`。
  */
 const RENDER_SKIN_MODE: 'lbs' | 'dqs' = 'dqs'
+
+/** 舒适度提示的阈值：限位利用率 ≥ 80% 才列出来（issue 009 Phase 4 的 UI 增量）。 */
+const COMFORT_WARN = 0.8
+
+/** 关节名 → 面板中文名（舒适度提示用）。 */
+const JOINT_LABELS: Record<string, string> = {
+  pelvis: '骨盆', spine: '腰', chest: '胸', neck: '颈', head: '头',
+  clavicleL: '左锁骨', shoulderL: '左肩', elbowL: '左肘', wristL: '左腕',
+  clavicleR: '右锁骨', shoulderR: '右肩', elbowR: '右肘', wristR: '右腕',
+  hipL: '左髋', kneeL: '左膝', ankleL: '左踝', toesL: '左趾',
+  hipR: '右髋', kneeR: '右膝', ankleR: '右踝', toesR: '右趾',
+}
 
 /** 21 项测量分组（key = manifest measure 名）。基准 cm 不手填：构建期实测写进
  *  manifest 的 baseCm，运行时经 readAsset 读到（2026-11-17 审计：手填 21 项有
@@ -219,6 +231,8 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
   const [clipId, setClipId] = useState('')
   const [clipLoop, setClipLoop] = useState(false)
   const [clipUi, setClipUi] = useState({ time: 0, duration: 0, playing: false, speed: 1 })
+  /** 舒适度提示：接近限位的关节（轮询求解器读数，变了才写 state）。 */
+  const [comfort, setComfort] = useState<Array<{ joint: string; swing: number; twist: number }>>([])
 
   // 懒挂载：拉资产 → 建 viewer → GLB 解码 + morph 就绪
   useEffect(() => {
@@ -312,6 +326,26 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
       viewer.setPose(POSES.find((p) => p.id === man.poseId)?.joints ?? {})
     }
   }, [man.poseId])
+
+  // 舒适度提示（issue 009 Phase 4 的 UI 增量）：每 400ms 读一次求解器的限位利用率，
+  // 读数变了才写 state。落定、播放片段、拖肢体都不给 store 发「姿势变了」的事件，
+  // 定时轮询是最省事又不漏的口径（21 个关节的读数，代价可忽略）。
+  useEffect(() => {
+    if (!man.modelReady) return
+    let last = ''
+    const read = (): void => {
+      const c = viewerRef.current?.comfort() ?? {}
+      const rows = Object.entries(c)
+        .map(([joint, v]) => ({ joint, swing: v.swing, twist: v.twist }))
+        .filter((r) => Math.max(r.swing, r.twist) >= COMFORT_WARN)
+        .sort((a, b) => Math.max(b.swing, b.twist) - Math.max(a.swing, a.twist))
+      const key = rows.map((r) => `${r.joint}:${r.swing.toFixed(2)}:${r.twist.toFixed(2)}`).join('|')
+      if (key !== last) { last = key; setComfort(rows) }
+    }
+    read()
+    const timer = setInterval(read, 400)
+    return () => { clearInterval(timer) }
+  }, [man.modelReady])
 
   // 视口模式：转视角 / 摆姿势
   useEffect(() => {
@@ -585,17 +619,42 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
    * 从归档回放姿势。
    *
    * 档里有**意图**（005 之后拍的都有）→ 按当前体型重解：同一个意图，换个身高
-   * 仍然是站得住的姿势 ✓；旧档只有关节表 → 直接钉关节表（逐字节复现）✓。
+   * 仍然是站得住的姿势 ✓；只有关节表（换骨之后拍的）→ 直接钉关节表（逐字节复现）✓。
+   *
+   * **换骨前的旧档**（没有 `schemaVersion`）：不钉旧骨架关节表，走 `legacyReplayPlan`：
+   * 有意图按意图重解，无意图按 poseId 映射当前同名预设；两者都没有才拒绝。
+   * 图片本身照常可读、可当生成参考图。
    */
   const replayRefPose = (r: RefSummaryView): void => {
     void (async () => {
       try {
         const viewer = viewerRef.current
         if (viewer === null) throw new Error('素体还没加载好')
-        const record = migrateRefRecord(await api.readRefRecord(r.id))
+        const raw = await api.readRefRecord(r.id)
+        if (isLegacyRefRecord(raw)) {
+          const plan = legacyReplayPlan(raw)
+          if (plan === null) {
+            throw new Error('旧档（换骨前的骨架）：没有意图且不是库内姿势，无法回放；参考图本身仍可用')
+          }
+          if (plan.kind === 'preset') {
+            if (!viewer.applyPreset(plan.poseId)) {
+              throw new Error(`旧档姿势「${plan.poseId}」在当前素体上不可用`)
+            }
+            patchMan({ targets: viewer.getTargets(), poseId: plan.poseId })
+          } else {
+            viewer.restorePose(raw.joints, plan.targets)
+            patchMan({
+              targets: viewer.getTargets(),
+              poseId: POSES.some((p) => p.id === raw.poseId) ? raw.poseId : 'unknown',
+            })
+          }
+          setState({ error: '' })
+          return
+        }
+        const record = migrateRefRecord(raw)
         const targets = fromRefTargets(record.targets)
         viewer.restorePose(record.joints, targets)
-        // 旧档没意图：钉关节表，姿势标签置 unknown（否则姿势下拉会把它当预设重解覆盖掉）
+        // 没意图：钉关节表，姿势标签置 unknown（否则姿势下拉会把它当预设重解覆盖掉）
         patchMan({ targets: viewer.getTargets(), poseId: targets === null ? 'unknown' : record.poseId })
         setState({ error: '' })
       } catch (e) {
@@ -779,6 +838,20 @@ export function MannequinView({ api }: { api: ImageDesignApi }): ReactNode {
             ))}
           </div>
           <span className="idi-hint">语义动作只改这一条意图，其余（骨盆高度、头朝向）保留。</span>
+          <span className="idi-meta">舒适度（限位利用率 ≥ 80% 的关节）</span>
+          {comfort.length === 0
+            ? <span className="idi-hint">各关节都在限位内。</span>
+            : comfort.map((r) => (
+              <div className="idi-row" key={r.joint}>
+                <span className="idi-meta">{JOINT_LABELS[r.joint] ?? r.joint}</span>
+                <span className="idi-spacer" />
+                <span className="idi-meta">
+                  {r.swing >= COMFORT_WARN ? `摆角 ${Math.round(r.swing * 100)}%` : ''}
+                  {r.swing >= COMFORT_WARN && r.twist >= COMFORT_WARN ? ' · ' : ''}
+                  {r.twist >= COMFORT_WARN ? `扭转 ${Math.round(r.twist * 100)}%` : ''}
+                </span>
+              </div>
+            ))}
         </div>
 
         <div className="idi-sec">

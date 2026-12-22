@@ -21,7 +21,11 @@ const metrics = fixtureMetrics(fx)
 /** 求解并量手臂链对躯干/腿的真网格穿深（米；0 = 没穿）。 */
 function solveAndMeasure(targets: PoseTargets, armContact: boolean): { pen: number; label: string; settled: boolean; joints: string } {
   const { host } = createSolverHostFixture(fx)
-  const solver = new PoseSolver(host, { groundY: metrics.groundY, armContact })
+  // `meshContact: false`：这条门禁只量**肘位解析器**本身（关节空间里让路）。网格口径的
+  // 链节投影（`meshChainTakeover`）也会推手目标，开着它两种配置都吃同一套目标空间修正，
+  // 解析器的效果被盖住（实测贴胸：关 4.8mm / 开 5.6mm，两边都低于网格接管 6mm 的门槛）。
+  // 网格口径自己的门禁在 tests/selfcontact.spec.ts。
+  const solver = new PoseSolver(host, { groundY: metrics.groundY, armContact, meshContact: false })
   solver.setTargets(targets)
   const { joints, settled } = solver.settle()
   const arm = poseContactJoints(fx, joints)

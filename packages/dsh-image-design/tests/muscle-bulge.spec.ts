@@ -274,7 +274,7 @@ describe('肌肉隆起：渲染侧隔离（host.applyPose 对拍）', () => {
       viewer.applyPreset('kneel')
       viewer.step(200)
       const joints = viewer.currentJoints()
-      const root = viewer.getTargets()!.root
+      const root = d.solver!.effectiveRoot()
 
       // 当前骨骼下的蒙皮矩阵（模型局部：沿父链乘到 model 为止，与 viewer 同口径）
       const mats = sm.skeleton.bones.map((bone, i) => {

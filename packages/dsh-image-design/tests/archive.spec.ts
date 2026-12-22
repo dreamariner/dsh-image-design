@@ -147,7 +147,7 @@ describe('归档：旧档迁移（schemaVersion）', () => {
     images: [{ file: 'ref-old_001.png' }],
   })
 
-  it('v1 档补上当前版本号，关节表按 16 关节键集规范化', () => {
+  it('v1 档补上当前版本号，关节表按当前关节键集规范化（缺的键补零，含 v6 新增的趾关节）', () => {
     const out = migrateRefRecord(v1())
     expect(out.schemaVersion).toBe(REF_SCHEMA_VERSION)
     expect(Object.keys(out.joints).sort()).toEqual([...JOINT_NAMES].sort())
@@ -188,8 +188,8 @@ describe('归档：旧档迁移（schemaVersion）', () => {
     expect(back.contact).toBeUndefined()
   })
 
-  it('当前归档格式版本是 v5（v3 补 upperDir / balance / contact，v4 补 support，v5 补 dynamic + comAccel）', () => {
-    expect(REF_SCHEMA_VERSION).toBe(5)
+  it('当前归档格式版本是 v6（v3 补 upperDir / balance / contact，v4 补 support，v5 补 dynamic + comAccel，v6 关节表从 19 扩到 21 关节）', () => {
+    expect(REF_SCHEMA_VERSION).toBe(6)
   })
 
   it('未知关节键被丢弃（回放不吃进野键）', () => {

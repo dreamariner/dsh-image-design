@@ -1,0 +1,9 @@
+{
+  "name": "mannequin-rapier-spike",
+  "private": true,
+  "type": "module",
+  "description": "issue 011 M0：rapier 对照 spike（只用于选型，不进产物）",
+  "devDependencies": {
+    "@dimforge/rapier3d-compat": "0.21.0"
+  }
+}

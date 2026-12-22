@@ -2,13 +2,13 @@
 id: 009
 type: refactor
 title: 素体物理仿真度系统重构（球云碰撞 + corrective morph + 全身物理 + 解剖约束）
-status: doing
+status: done
 priority: P1
 labels: [mannequin, physics, architecture]
 created: 2026-11-22
-updated: 2026-11-22
+updated: 2026-12-22
 assignee: agent
-related: [003, 004, 005]
+related: [003, 004, 005, 010, 011]
 ---
 
 # 009 · 素体物理仿真度系统重构
@@ -149,6 +149,13 @@ issue 005 落地的姿势系统（意图层 → PBD 物理/约束 → JointRotat
       替换，代理口径补丁（0.9/1.0 双收缩、锁骨补录、SAFE 余量）删除
 - [x] Phase 2：全角度屈曲半径比 ≥ 0.97（pose-collapse 收紧）；corrective 不破坏
       cm 级测量精度（morph-precision 保持绿）
+      （2026-12-17 更正：这一框原先勾错了。2026-11-23 矫正层重构的实测是膝 0.90、
+      肘 0.95，环带恢复未到 100%，0.97 没达到；后一半「不破坏 cm 级测量」成立。
+      达标的入口在 010 Phase 4 的全关节矫正与 DQS 切换）
+      （2026-12-22 补证后勾：DQS 已是默认渲染蒙皮，`tests/pose-collapse-dqs.spec.ts`
+      门禁收紧到膝 / 肘均 ≥ 0.97，20 条全绿；8 预设 DQS 重烘矫正后膝 99.9%~100.1%、
+      肘 98.2%~100.3%。`biomech-audit` 100 组 fuzz 无关节超限 / 无铰链反折，
+      `morph-precision` 保持绿）
 - [x] Phase 3a：现有 targets/pose-geometry 门禁保持绿；fuzz 真网格审计在门禁内
       （≤8mm 目标未达，见进度日志的剩余限制记录）
 - [x] Phase 3b（增量）：外部 collider（rootDrop 支撑语义）+ COM 平衡断言 +
@@ -386,3 +393,30 @@ issue 005 落地的姿势系统（意图层 → PBD 物理/约束 → JointRotat
   **教训**：任何「从几何估解剖方向」的量都要用**宿主已有的解剖系**交叉验证 ——
   自己估的方向一旦偏了 90°，下游会用一个 180° 的腕去补，症状出现在完全另一
   个地方（腕），根因却在「方向的估计」上。
+- 2026-12-17  agent  **文档收口（逐条核对未完成项，与 010 / 011 对齐）**
+  · **Phase 2 验收框更正**：原勾「全角度屈曲半径比 ≥ 0.97」，与 2026-11-23 的实测
+    （膝 0.90、肘 0.95，环带恢复未到 100%）矛盾，已取消勾选并写明实测值。
+  · **Phase 0 门禁「后续阶段逐级收紧」没兑现**：2026-11-23 反而放宽过一次
+    （pose-fuzz `GATE_ARM_MM` 60 → 62）。重标入口在 010 Phase 3c（8 预设与 fuzz
+    重新标定）与 011 M5。
+  · **舒适度惩罚场只做了指标输出**（`debugComfort`）：「喂给自动求解」那半并入
+    011 M4（意图软约束），因为补丁层求解器要被引擎换掉；「UI 提示」那半留在本
+    issue，与 3b 的 collider 摆放 UI 一起做。
+  · **舒适度提示（UI 增量）已落地**：`Viewer.comfort()` 把求解器的 `debugComfort()`
+    接到面板，「摆姿势」段列出限位利用率 ≥ 80% 的关节（摆角 / 扭转各给百分比）。每
+    400ms 轮询一次、读数变了才写 state（落定、播放片段、拖肢体都不给 store 发事件）。
+    门禁 `tests/viewer-comfort.spec.ts`（与求解器同源 + 取值在 0..1）。
+  · **collider 摆放 UI 暂不做**：椅子的 `rootDrop` 语义（髋骨允许高于座面一个臀落差）
+    是补丁层求解器的产物，全身物理（011 M2）里骨盆刚体直接落在座面上，这个语义会变。
+    等 M2 之后再做，免得做两遍。
+  · **本 issue 不再执行**：真网格穿深 ≤ 8mm / ≤ 3mm、全身 XPBD、3b 拖拽手感、
+    矫正层 2D 键、DQS、手指接触，入口分别是 010 Phase 3 / Phase 4 与 011 M0~M5。
+- 2026-12-22  agent  **Phase 2 补证与收口**
+  · DQS 自 2026-12-09 起已是运行时默认蒙皮，2026-12-22 已用 ZCode 内置浏览器连 DSH
+    实机验收并修复 DQS 衣壳，确认保留 DQS 路线（LBS 仅作回退）。
+  · `tests/pose-collapse-dqs.spec.ts` 环带门禁从膝 0.90 / 肘 0.95 收紧到两者均 ≥ 0.97
+    （issue 009 Phase 2 与 010 Phase 2 的验收线），20 条全绿；实测 8 预设 DQS 重烘矫正后
+    膝 99.9%~100.1%、肘 98.2%~100.3%，裸 DQS 最差 96.9%（肘 hands-on-hips / run），
+    重烘矫正补回 ≥ 0.97。
+  · `tests/biomech-audit.spec.ts` 100 组 fuzz 无关节超限 / 无铰链反折，
+    `tests/morph-precision.spec.ts` 保持绿；本 issue 验收清单全部勾选，status 改 `done`。

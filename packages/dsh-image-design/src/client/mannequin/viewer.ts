@@ -26,7 +26,9 @@ import { accumulateMuscle, bakeMuscleFields, MUSCLE_BULGE_STRENGTH, type MuscleD
 import { buildSuit, applySuitDeform, SUIT_COLOR, SUIT_ROUGHNESS, type SuitBuild } from './suit.ts'
 
 import { PoseSolver, cloneTargets, type EndEffectorId, type EndEffectorTarget, type PoseTargets, type Vec3 } from './solver.ts'
+import { EnginePoseSolver } from './engine/index.ts'
 import { createSolverHost, type MannequinGeometry } from './host.ts'
+import { MeshSelfContact } from './selfcontact.ts'
 import { boneDualQuats, skinDualQuatInto } from './dqs.ts'
 import { computeBodyMetrics, poseTargets as presetTargets, type BodyMetrics } from './targets.ts'
 import { computeBodyMass, type BodyMass } from './mass.ts'
@@ -99,6 +101,11 @@ export interface Viewer {
   setMode(mode: ViewerMode): void
   /** 求解是否已落定（落定后物理不再推进，省电）。 */
   settled(): boolean
+  /**
+   * 各关节的限位利用率（0 = 舒适，1 = 顶死；求解器未就绪时为空表）。
+   * 面板的舒适度提示读它（issue 009 Phase 4 的 UI 增量）。
+   */
+  comfort(): Record<string, { swing: number; twist: number }>
   setCamera(orbit: OrbitState, shot: ShotKind): void
   /** 模型实测身高（m，加载后可得），相机与构图的基准。 */
   bodyHeightM(): number
@@ -130,7 +137,7 @@ export interface ViewerDebug {
   binding: RigBinding | null
   skinMesh: THREE.SkinnedMesh | null
   host: ReturnType<typeof createSolverHost> | null
-  solver: PoseSolver | null
+  solver: PoseSolver | EnginePoseSolver | null
   metrics: BodyMetrics | null
   /** 形变后的 bind base（米）：矫正层的叠加基准。 */
   corrBaseM: Float32Array | null
@@ -170,6 +177,13 @@ export interface ViewerEnv {
    * 之后才默认打开。
    */
   skinMode?: 'lbs' | 'dqs'
+  /**
+   * 求解器实现（issue 011 M5）：
+   *   · 'engine'（缺省）= EnginePoseSolver（参考层 + 全身物理引擎适配层，输出 21 关节表）；
+   *   · 'patch' = 旧补丁流水线 PoseSolver（仅作回归对照 / 开关回退）。
+   * 逐帧调用面相同。
+   */
+  solver?: 'patch' | 'engine'
 }
 
 /** 视口交互模式：转视角 / 摆姿势。 */
@@ -230,6 +244,14 @@ export function createViewer(
   const studio = buildStudio()
   const scene = studio.scene
   const headless = env.headless === true
+  const createPoseSolver = (
+    host: ReturnType<typeof createSolverHost>,
+    groundY: number,
+  ): PoseSolver | EnginePoseSolver => {
+    return env.solver === 'patch'
+      ? new PoseSolver(host, { groundY })
+      : new EnginePoseSolver(host, { groundY })
+  }
 
   const renderer: THREE.WebGLRenderer | null = headless ? null : new THREE.WebGLRenderer({ antialias: true })
   if (renderer !== null) {
@@ -292,7 +314,7 @@ export function createViewer(
   let baseTopY = 1.7
   // ── 物理求解（issue 005）：意图目标 → 关节角 ──
   /** 求解器（意图 → 物理 + 约束 + IK → 关节角）。 */
-  let solver: PoseSolver | null = null
+  let solver: PoseSolver | EnginePoseSolver | null = null
   /**
    * 几何宿主（探针 / 球云 / 锚点代理 / 手部尺寸）。
    *
@@ -515,7 +537,7 @@ export function createViewer(
       if (host !== null && key !== lastRebindKey) {
         lastRebindKey = key
         host.rebind(morphedM)
-        solver = new PoseSolver(host, { groundY: metrics?.groundY ?? 0 })
+        solver = createPoseSolver(host, metrics?.groundY ?? 0)
         if (currentTargets !== null) solver.setTargets(currentTargets, { reset: true })
       }
     }
@@ -690,6 +712,16 @@ export function createViewer(
         nextDqs.push(i)
       }
       correctiveApplied = nextDqs
+      // DQS 模式：衣壳也按新的 bind 身体（含矫正 / 隆起）重建，后续 skinRender 直接把
+      // 这份 bind 壳几何按骨变换做 DQS，切向平滑位移才会随姿势一起旋转。
+      if (suitBuild !== null && suitMesh !== null) {
+        const bodyNor = skinMesh.geometry.getAttribute('normal').array as Float32Array
+        const sp = suitMesh.geometry.getAttribute('position') as THREE.BufferAttribute
+        const sn = suitMesh.geometry.getAttribute('normal') as THREE.BufferAttribute
+        applySuitDeform(suitBuild, arr, bodyNor, sp.array as Float32Array, sn.array as Float32Array)
+        sp.needsUpdate = true
+        sn.needsUpdate = true
+      }
       return
     }
     const attr = skinMesh.geometry.getAttribute('position') as THREE.BufferAttribute
@@ -713,7 +745,7 @@ export function createViewer(
     // 「body + 法线 × offset」，身体被矫正 / 肌肉隆起推出几毫米，壳必须同步，
     // 否则肌肉会从布料里顶出来（大腿 / 胸都在壳覆盖区内）。LBS 模式下壳是独立
     // SkinnedMesh，改它的 bind 顶点就够（GPU 蒙皮带它一起走）；DQS 模式在上面
-    // 由 skinRender 按摆好姿势的顶点重算，不走这里。
+    // 按 bindWithCorr 重建壳（由 skinRender 做 DQS），不走这里。
     if (suitBuild !== null && suitMesh !== null && (wrote || correctiveApplied.length > 0)) {
       const bodyNor = skinMesh.geometry.getAttribute('normal').array as Float32Array
       const sp = suitMesh.geometry.getAttribute('position') as THREE.BufferAttribute
@@ -725,8 +757,14 @@ export function createViewer(
   }
 
   /**
-   * DQS 渲染蒙皮（issue 010 Phase 4）：把 bindWithCorr 按当前骨位做双四元数蒙皮，
-   * 写进渲染网格的位置 / 法线；紧身衣壳按**摆好姿势的**身体顶点 + 法线重算。
+   * DQS 渲染蒙皮（issue 010 Phase 4）：把 bindWithCorr 与 bind 壳几何分别按当前骨位
+   * 做双四元数蒙皮，写进渲染网格的位置 / 法线。
+   *
+   * 衣壳必须和身体走同一套骨变换，而不能拿摆好姿势的身体顶点再用 `applySuitDeform`
+   * 重建：壳边界平滑位移（`SuitBuild.tangent`）是 bind 空间的切向量，直接加到摆好
+   * 姿势的顶点上不会随姿势旋转，肩 / 髋转起来会把边界顶点推进身体里，实机侧后方
+   * 能看到锯齿状皮肤从布料破口钻出来。衣壳绑定时已从身体复制了同一份 skinIndex /
+   * skinWeight，直接对 bind 壳做 DQS 就自动带上切向位移和矫正 / 肌肉位移。
    *
    * 全量 1.9 万顶点 + 法线实测约 1.5ms（Node），拖拽够用 ✓。
    * 骨骼矩阵走模型局部父链（与宿主同一口径，不经 holder 的世界矩阵）。
@@ -743,22 +781,28 @@ export function createViewer(
     const bones = skinMesh.skeleton.bones
     const mats = bones.map((b, i) => modelLocalMatrix(b, model!, new THREE.Matrix4())
       .multiply(skinMesh!.skeleton.boneInverses[i]))
+    const dqs = boneDualQuats(mats)
     const posAttr = rb.geometry.getAttribute('position') as THREE.BufferAttribute
     const norAttr = rb.geometry.getAttribute('normal') as THREE.BufferAttribute
     skinDualQuatInto(
-      boneDualQuats(mats), skinIndex, skinWeight, bwc, bindNor,
+      dqs, skinIndex, skinWeight, bwc, bindNor,
       g.getAttribute('position').count,
       posAttr.array as Float32Array, norAttr.array as Float32Array,
     )
     posAttr.needsUpdate = true
     norAttr.needsUpdate = true
     rb.geometry.computeBoundingSphere()
-    if (rs !== null && suitBuild !== null) {
+    if (rs !== null && suitBuild !== null && suitMesh !== null) {
+      const sg = suitMesh.geometry
+      const suitIndex = sg.getAttribute('skinIndex') as THREE.BufferAttribute
+      const suitWeight = sg.getAttribute('skinWeight') as THREE.BufferAttribute
+      const suitBindPos = sg.getAttribute('position').array as Float32Array
+      const suitBindNor = sg.getAttribute('normal').array as Float32Array
       const sp = rs.geometry.getAttribute('position') as THREE.BufferAttribute
       const sn = rs.geometry.getAttribute('normal') as THREE.BufferAttribute
-      applySuitDeform(
-        suitBuild,
-        posAttr.array as Float32Array, norAttr.array as Float32Array,
+      skinDualQuatInto(
+        dqs, suitIndex, suitWeight, suitBindPos, suitBindNor,
+        sg.getAttribute('position').count,
         sp.array as Float32Array, sn.array as Float32Array,
       )
       sp.needsUpdate = true
@@ -903,7 +947,7 @@ export function createViewer(
           // 绑定姿态 + 实测脚底（applyBody 之后会按 morph 后的几何再算一遍）
           const ext = bindExtents(basePositionM ?? new Float32Array(0))
           metrics = computeBodyMetrics((name) => built.geom.bindBoneAt(name), { soleY: ext.soleY })
-          solver = new PoseSolver(host, { groundY: metrics.groundY })
+          solver = createPoseSolver(host, metrics.groundY)
         }
 
         // 紧身衣：顶点色涂装（见 suit.ts）。HM08 是裸体网格，参考图喂图片模型
@@ -927,6 +971,13 @@ export function createViewer(
         })
         suitMesh = new THREE.SkinnedMesh(suitBuild.geometry, new THREE.MeshStandardMaterial({
           color: SUIT_COLOR, roughness: SUIT_ROUGHNESS, metalness: 0,
+          // 衣壳是体表外扩 6mm 的薄层：髋 / 膝深折处偏移面会自交，三角形内部有
+          // 亚毫米级（实测 ≤ 2mm）穿进身体面，顶点间隙仍为正。WebGL 深度偏移把
+          // 布料整体往镜头方向让 1 个单位，盖住这类贴合边界而不改几何（布料始终
+          // 在身体外侧，偏移量远小于躯干厚度，不会让远侧布料穿出来）。
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
         }))
         suitMesh.name = 'suit'
         suitMesh.bind(skinMesh.skeleton, skinMesh.bindMatrix)
@@ -996,8 +1047,13 @@ export function createViewer(
           settled: () => solver?.settled() ?? true,
           mode: () => mode,
           metrics: () => metrics,
-          // 实机诊断用：rAF 被节流时手动推求解（页面控制台/自动化探针调）
-          forceStep: (substeps?: number) => (solver === null ? null : solver.step(substeps ?? 8)),
+          // 实机诊断用：rAF 被节流时手动推求解并应用（页面控制台/自动化探针调）
+          forceStep: (substeps?: number) => {
+            if (solver === null) return null
+            const joints = solver.step(substeps ?? 8)
+            applyPose(joints, effectiveRoot())
+            return joints
+          },
         }
         dirty = true
         resolve()
@@ -1304,6 +1360,9 @@ export function createViewer(
     settled(): boolean {
       return solver?.settled() ?? true
     },
+    comfort(): Record<string, { swing: number; twist: number }> {
+      return solver?.debugComfort() ?? {}
+    },
     setCamera(nextOrbit: OrbitState, nextShot: ShotKind): void {
       camState.orbit = { ...nextOrbit }
       camState.shot = nextShot
@@ -1452,6 +1511,7 @@ function createMeshGeometry(
   const v = new THREE.Vector3()
   const modelInv = new THREE.Matrix4()
   const boneMats: THREE.Matrix4[] = []
+  let selfContact: MeshSelfContact | null = null
   const geom2: MannequinGeometry = {
     boneAt: (name: string) => {
       const bone = binding.byName.get(name)
@@ -1514,6 +1574,23 @@ function createMeshGeometry(
         out[k * 3] = x; out[k * 3 + 1] = y; out[k * 3 + 2] = z
       }
       return out
+    },
+    // 网格级自碰撞窄相（issue 010 Phase 3 前置）：拓扑只算一次，跨姿势 / 跨体型复用
+    //（面片集不随 morph 变；蒙皮位置由 applyPose 现算）。
+    selfContact: () => {
+      if (selfContact === null) {
+        const indexAttr = geom.getIndex()
+        selfContact = new MeshSelfContact({
+          bindPositions,
+          bindNormals,
+          indices: Uint32Array.from((indexAttr?.array ?? []) as ArrayLike<number>),
+          skinIndex: skinIndex.array,
+          skinWeight: skinWeight.array,
+          boneNames: boneList.map((b) => b.name),
+          bodyVertexCount: binding.bodyVertexCount,
+        })
+      }
+      return selfContact
     },
   }
   return { geom: geom2, dominant }

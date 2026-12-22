@@ -110,6 +110,8 @@ export interface SegmentMass {
   inertiaTransverse: number
   /** 骨轴长度（m）。 */
   length: number
+  /** 本段三角形顶点在绑定姿态下的包围盒（模型空间，米）。引擎的足部碰撞球按它摆。 */
+  bounds: { lo: THREE.Vector3; hi: THREE.Vector3 }
 }
 
 /** 全身质量属性。 */
@@ -306,9 +308,18 @@ export function computeBodyMass(input: MassInput): BodyMass {
       transverse += m * (0.25 * r2 + off * off)
     }
 
+    const bLo = new THREE.Vector3(Infinity, Infinity, Infinity)
+    const bHi = new THREE.Vector3(-Infinity, -Infinity, -Infinity)
+    for (let t = 0; t < tri.length; t++) {
+      const vi = tri[t]
+      bLo.x = Math.min(bLo.x, p[vi * 3]); bLo.y = Math.min(bLo.y, p[vi * 3 + 1]); bLo.z = Math.min(bLo.z, p[vi * 3 + 2])
+      bHi.x = Math.max(bHi.x, p[vi * 3]); bHi.y = Math.max(bHi.y, p[vi * 3 + 1]); bHi.z = Math.max(bHi.z, p[vi * 3 + 2])
+    }
+
     segments.push({
       name: spec.name, kind: spec.kind, mass, volume, density,
       com, axis, inertiaAxial: axial, inertiaTransverse: transverse, length: len,
+      bounds: { lo: bLo, hi: bHi },
     })
     totalMass += mass
     totalVolume += volume

@@ -93,8 +93,9 @@ describe('椅子坐姿（外部 collider）', () => {
     let worstIdx = -1
     for (let i = 0; i < fx.bodyVertexCount; i++) {
       const p = new THREE.Vector3(posed[i * 3], posed[i * 3 + 1], posed[i * 3 + 2])
-      for (const box of solver.externalColliders) {
-        const d = boxDistance(p, box)
+      for (const collider of solver.externalColliders) {
+        if (collider.kind === 'plane' || collider.kind === 'cylinder') continue
+        const d = boxDistance(p, collider)
         if (d < worst) {
           worst = d
           worstIdx = i

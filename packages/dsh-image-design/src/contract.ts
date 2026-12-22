@@ -267,10 +267,6 @@ export interface RefPoseTargets {
  * v1：没有版本号的历史档（issue 005 时代）：16 关节欧拉表 + 可选意图目标。
  * v2：关节表语义不变（扭转沿扭转骨的分布是**应用时派生**的，不进档），
  *     新增 `schemaVersion`，关节表按当前 16 关节键集规范化（缺键补零、未知键丢弃）。
- * v5：当前。`balance` 增加 `'dynamic'`（判据量 ZMP），配套 `comAccel`（质心水平加速度）。
- *     步态是动态平衡：质心本来就跑到支撑多边形外，该落进多边形的是 ZMP。
- * v4：意图目标再补 `support`（支撑声明）：质心裕度的支撑多边形按它取。
- *     同样是可选字段，v1~v3 的旧档缺省 = 双脚都算（与当年口径一致）。
  * v3：意图目标补上三个**会改变解**的字段：末端的 `upperDir`（声明式上臂方向）、
  *     整份目标的 `balance`（平衡模式）与 `contact`（接触范围）。v2 的 `toRefTargets`
  *     直接丢了这三个字段，于是「声明了上臂方向 / 开了静态平衡」的姿势归档再回放，
@@ -278,10 +274,17 @@ export interface RefPoseTargets {
  *     （缺 = 求解器缺省：upperDir 无、balance `'off'`、contact `'body'`），
  *     但那意味着旧档回放与当年不完全一致 —— 已经落盘的 v2 档救不回来，只能从这里
  *     往后不再丢。
+ * v4：意图目标再补 `support`（支撑声明）：质心裕度的支撑多边形按它取。
+ *     同样是可选字段，v1~v3 的旧档缺省 = 双脚都算（与当年口径一致）。
+ * v5：`balance` 增加 `'dynamic'`（判据量 ZMP），配套 `comAccel`（质心水平加速度）。
+ *     步态是动态平衡：质心本来就跑到支撑多边形外，该落进多边形的是 ZMP。
+ * v6：当前。关节表从 19 关节扩到 21 关节（新增 `toesL` / `toesR` 趾关节，issue 010
+ *     Phase 2）。旧档没有这两个键，迁移时补零 —— 骨架级姿势**不变**（当年的脚趾本来就
+ *     是跟着脚整体转的）。
  * 以后改关节表形状（例如内部改四元数、新增骨）或再往意图里加求解器入参时，在这里
  * 升版，并在 `migrateRefRecord` 里补一段「旧版 → 新版」的映射。
  */
-export const REF_SCHEMA_VERSION = 5
+export const REF_SCHEMA_VERSION = 6
 
 /** 参考图清单（ref.json 内容，也是 readRefRecord 的 wire 返回形状）。 */
 export interface RefShotRecord {

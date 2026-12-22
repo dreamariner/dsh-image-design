@@ -47,10 +47,26 @@ export interface SurfaceInput {
   positions: Float32Array
   /** 三角形索引（长度 = 面数 × 3）。 */
   indices: Uint32Array
-  /** 绑定姿态顶点法线（用于给面定向）。 */
+  /** 绑定姿态顶点法线（用于给面定向；给了 `topology` 就不再需要）。 */
   bindNormals: Float32Array
   /** 空间索引格边长（米）。默认 0.05。 */
   cellSize?: number
+  /**
+   * 预计算的拓扑（面朝向 / 边表 / 边界标记）。同一套面片反复换姿势时传它，
+   * 省掉每次的边哈希表与朝向 BFS（见 `buildSurfaceTopology`）。
+   */
+  topology?: SurfaceTopology
+}
+
+/** 两条边向量的夹角（弧度；角权重）。 */
+function cornerAngle(
+  ux: number, uy: number, uz: number,
+  vx: number, vy: number, vz: number,
+): number {
+  const lu = Math.hypot(ux, uy, uz), lv = Math.hypot(vx, vy, vz)
+  if (lu < 1e-12 || lv < 1e-12) return 0
+  const c = (ux * vx + uy * vy + uz * vz) / (lu * lv)
+  return Math.acos(c > 1 ? 1 : c < -1 ? -1 : c)
 }
 
 const v3 = (a: Float32Array, i: number): THREE.Vector3 =>
@@ -583,6 +599,116 @@ export function measureSegmentRadiusProfile(
   }
 }
 
+/**
+ * 网格表面的**拓扑**（与姿势无关，只随面片集变）：面朝向、边表、边界标记。
+ *
+ * 为什么要单独拎出来（2026-12-13）：建一次 `CollisionSurface` 的耗时里，拓扑部分
+ * （边哈希表 + 朝向 BFS + 边界统计）占大头，而它**不随姿势变** —— 换姿势只需要重算
+ * 面法线、伪法线与空间格。求解器要按子步用网格级量具，就必须把这两部分拆开
+ * （实测 18180 片：整体 29ms，其中拓扑约 20ms）。
+ */
+export interface SurfaceTopology {
+  faceCount: number
+  edgeCount: number
+  /** 每个面 3 条边的边号，依次是 (a,b) / (b,c) / (c,a)。 */
+  faceEdges: Uint32Array
+  /** 每条边的相邻面片数（< 2 = 目标区域的边界边，内外方向无定义）。 */
+  edgeFaceCount: Uint32Array
+  /** 落在边界边上的顶点（1 = 是）。 */
+  vertOnBoundary: Uint8Array
+  /** 每个面的朝向乘子（+1 / −1，已含全局翻转）。 */
+  faceSign: Int8Array
+}
+
+/**
+ * 由面片集算拓扑。`positions` / `bindNormals` 只用来定**全局朝向**（多数表决），
+ * 逐面的翻面标记是纯拓扑的（沿边邻接传播）。
+ */
+export function buildSurfaceTopology(
+  indices: Uint32Array,
+  positions: Float32Array,
+  bindNormals: Float32Array,
+): SurfaceTopology {
+  const faceCount = indices.length / 3
+  // ① 边表：key = lo·1e7 + hi → 边号
+  const edgeId = new Map<number, number>()
+  const faceEdges = new Uint32Array(faceCount * 3)
+  const edgeFaces: number[] = []
+  for (let f = 0; f < faceCount; f++) {
+    for (let k = 0; k < 3; k++) {
+      const a = indices[f * 3 + k]!
+      const b = indices[f * 3 + ((k + 1) % 3)]!
+      const lo = Math.min(a, b), hi = Math.max(a, b)
+      const key = lo * 1e7 + hi
+      let id = edgeId.get(key)
+      if (id === undefined) { id = edgeFaces.length; edgeId.set(key, id); edgeFaces.push(0) }
+      faceEdges[f * 3 + k] = id
+      edgeFaces[id] = (edgeFaces[id] ?? 0) + 1
+    }
+  }
+  const edgeCount = edgeFaces.length
+  // ② 朝向传播（2 着色）：共享一条边的两个面，共边方向应当相反
+  const state = new Int8Array(faceCount).fill(-1)
+  const adj: { face: number; same: boolean }[][] = Array.from({ length: faceCount }, () => [])
+  // 每个面在每条边上记下方向，配对相邻面
+  const edgeFirst = new Int32Array(edgeCount).fill(-1)
+  const edgeFirstDir = new Int8Array(edgeCount)
+  for (let f = 0; f < faceCount; f++) {
+    for (let k = 0; k < 3; k++) {
+      const id = faceEdges[f * 3 + k]!
+      if (edgeFaces[id] !== 2) continue
+      const dir = (indices[f * 3 + k]! < indices[f * 3 + ((k + 1) % 3)]!) ? 1 : -1
+      const g = edgeFirst[id]!
+      if (g < 0) { edgeFirst[id] = f; edgeFirstDir[id] = dir } else {
+        const same = dir === edgeFirstDir[id]
+        adj[f]!.push({ face: g, same })
+        adj[g]!.push({ face: f, same })
+      }
+    }
+  }
+  const queue: number[] = []
+  for (let f = 0; f < faceCount; f++) {
+    if (state[f] !== -1) continue
+    state[f] = 0
+    queue.push(f)
+    while (queue.length > 0) {
+      const cur = queue.pop() as number
+      for (const e of adj[cur]!) {
+        const want = state[cur]! ^ (e.same ? 1 : 0)
+        if (state[e.face] === -1) { state[e.face] = want; queue.push(e.face) }
+      }
+    }
+  }
+  // ③ 全局朝向：多数面与绑定法线同向 → 朝外
+  let vote = 0
+  for (let f = 0; f < faceCount; f++) {
+    const ia = indices[f * 3]!, ib = indices[f * 3 + 1]!, ic = indices[f * 3 + 2]!
+    const ax = positions[ia * 3]!, ay = positions[ia * 3 + 1]!, az = positions[ia * 3 + 2]!
+    const e1x = positions[ib * 3]! - ax, e1y = positions[ib * 3 + 1]! - ay, e1z = positions[ib * 3 + 2]! - az
+    const e2x = positions[ic * 3]! - ax, e2y = positions[ic * 3 + 1]! - ay, e2z = positions[ic * 3 + 2]! - az
+    const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x
+    const rx = bindNormals[ia * 3]! + bindNormals[ib * 3]! + bindNormals[ic * 3]!
+    const ry = bindNormals[ia * 3 + 1]! + bindNormals[ib * 3 + 1]! + bindNormals[ic * 3 + 1]!
+    const rz = bindNormals[ia * 3 + 2]! + bindNormals[ib * 3 + 2]! + bindNormals[ic * 3 + 2]!
+    const s = state[f] === 1 ? -1 : 1
+    vote += s * (rx * nx + ry * ny + rz * nz)
+  }
+  const globalFlip = vote < 0 ? -1 : 1
+  const faceSign = new Int8Array(faceCount)
+  for (let f = 0; f < faceCount; f++) faceSign[f] = (state[f] === 1 ? -1 : 1) * globalFlip
+  // ④ 边界标记
+  const vertOnBoundary = new Uint8Array(positions.length / 3)
+  for (let f = 0; f < faceCount; f++) {
+    for (let k = 0; k < 3; k++) {
+      const id = faceEdges[f * 3 + k]!
+      if (edgeFaces[id]! >= 2) continue
+      vertOnBoundary[indices[f * 3 + k]!] = 1
+      vertOnBoundary[indices[f * 3 + ((k + 1) % 3)]!] = 1
+    }
+  }
+  return { faceCount, edgeCount, faceEdges, edgeFaceCount: Uint32Array.from(edgeFaces), vertOnBoundary, faceSign }
+}
+
 export class CollisionSurface {
   private readonly pos: Float32Array
   private readonly idx: Uint32Array
@@ -591,12 +717,12 @@ export class CollisionSurface {
   private readonly faceN: Float32Array
   /** 每个顶点的角度加权伪法线（xyz 连续）。 */
   private readonly vertN: Float32Array
-  /** 每条边的伪法线（相邻两面法线和）。 */
-  private readonly edgeN: Map<number, THREE.Vector3>
-  /** 每条边的相邻面片数（=1 → 目标区域的边界边）。 */
-  private readonly edgeFaceCount = new Map<number, number>()
+  /** 每条边的伪法线（相邻两面法线和；xyz 连续，按边号排）。 */
+  private readonly edgeN: Float32Array
+  private readonly faceEdges: Uint32Array
+  private readonly edgeFaceCount: Uint32Array
   /** 位于边界边上的顶点（符号无定义）。 */
-  private readonly vertOnBoundary = new Set<number>()
+  private readonly vertOnBoundary: Uint8Array
   private readonly cellSize: number
   private readonly gridMin = new THREE.Vector3()
   private readonly gridDim = new THREE.Vector3()
@@ -609,173 +735,99 @@ export class CollisionSurface {
     this.faceCount = input.indices.length / 3
     this.faceN = new Float32Array(this.faceCount * 3)
     this.vertN = new Float32Array(input.positions.length / 3 * 3)
-    this.edgeN = new Map()
+    const topo = input.topology ?? buildSurfaceTopology(input.indices, input.positions, input.bindNormals)
+    this.faceEdges = topo.faceEdges
+    this.edgeFaceCount = topo.edgeFaceCount
+    this.vertOnBoundary = topo.vertOnBoundary
+    this.edgeN = new Float32Array(topo.edgeCount * 3)
+    const pos = this.pos
+    const idx = this.idx
+    const faceN = this.faceN
+    const vertN = this.vertN
+    const edgeN = this.edgeN
 
-    // ① 面法线：先算几何法线，再用**拓扑 BFS 统一朝向**
-    //    为什么不能「按绑定法线逐面定向」：源网格里有**翻面三角形**（MakeHuman 底网格
-    //    的已知怪癖），逐面按顶点法线定向会把这些翻面片的法线定成**朝内**，
-    //    于是最近点落在它们附近时符号判反（实测：a-pose 报 6cm 假穿深）。
-    //    正确做法：沿边邻接把朝向传播成一致的（翻面标记做 2-着色），
-    //    再用「绑定法线多数表决」定全局朝外还是朝内。
-    const geoN = new Float32Array(this.faceCount * 3)
+    // ① 面法线（朝向乘子来自拓扑）
     for (let f = 0; f < this.faceCount; f++) {
-      const ia = this.idx[f * 3], ib = this.idx[f * 3 + 1], ic = this.idx[f * 3 + 2]
-      const a = v3(this.pos, ia), b = v3(this.pos, ib), c = v3(this.pos, ic)
-      const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a))
-      if (n.lengthSq() < 1e-16) n.set(0, 0, 0); else n.normalize()
-      geoN[f * 3] = n.x; geoN[f * 3 + 1] = n.y; geoN[f * 3 + 2] = n.z
+      const ia = idx[f * 3]!, ib = idx[f * 3 + 1]!, ic = idx[f * 3 + 2]!
+      const ax = pos[ia * 3]!, ay = pos[ia * 3 + 1]!, az = pos[ia * 3 + 2]!
+      const e1x = pos[ib * 3]! - ax, e1y = pos[ib * 3 + 1]! - ay, e1z = pos[ib * 3 + 2]! - az
+      const e2x = pos[ic * 3]! - ax, e2y = pos[ic * 3 + 1]! - ay, e2z = pos[ic * 3 + 2]! - az
+      let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x
+      const l = Math.hypot(nx, ny, nz)
+      if (l < 1e-8) { nx = 0; ny = 0; nz = 0 } else { nx /= l; ny /= l; nz /= l }
+      const s = topo.faceSign[f]!
+      nx *= s; ny *= s; nz *= s
+      faceN[f * 3] = nx; faceN[f * 3 + 1] = ny; faceN[f * 3 + 2] = nz
     }
-    const flip = this.orientFaces(geoN)
-    // 全局朝向：多数面与绑定法线同向 → 朝外
-    let vote = 0
+    // 顶点 / 边伪法线（角权重累加）
     for (let f = 0; f < this.faceCount; f++) {
-      const ia = this.idx[f * 3], ib = this.idx[f * 3 + 1], ic = this.idx[f * 3 + 2]
-      const ref = v3(input.bindNormals, ia).add(v3(input.bindNormals, ib)).add(v3(input.bindNormals, ic))
-      const s = flip[f] === 1 ? -1 : 1
-      const d = ref.x * s * geoN[f * 3] + ref.y * s * geoN[f * 3 + 1] + ref.z * s * geoN[f * 3 + 2]
-      vote += d
-    }
-    const globalFlip = vote < 0 ? -1 : 1
-    for (let f = 0; f < this.faceCount; f++) {
-      const s = (flip[f] === 1 ? -1 : 1) * globalFlip
-      this.faceN[f * 3] = s * geoN[f * 3]
-      this.faceN[f * 3 + 1] = s * geoN[f * 3 + 1]
-      this.faceN[f * 3 + 2] = s * geoN[f * 3 + 2]
-    }
-    // 顶点/边伪法线（用定好朝向的面法线累加）
-    for (let f = 0; f < this.faceCount; f++) {
-      const ia = this.idx[f * 3], ib = this.idx[f * 3 + 1], ic = this.idx[f * 3 + 2]
-      const n = v3(this.faceN, f)
-      const pa = v3(this.pos, ia), pb = v3(this.pos, ib), pc = v3(this.pos, ic)
-      const e0 = new THREE.Vector3().subVectors(pb, pa)
-      const e1 = new THREE.Vector3().subVectors(pc, pa)
-      const e2 = new THREE.Vector3().subVectors(pc, pb)
-      const l0 = e0.length(), l1 = e1.length(), l2 = e2.length()
-      const angA = Math.acos(THREE.MathUtils.clamp(e0.dot(e1) / Math.max(1e-12, l0 * l1), -1, 1))
-      const angB = Math.acos(THREE.MathUtils.clamp(new THREE.Vector3().subVectors(pa, pb).dot(e2) / Math.max(1e-12, l0 * l2), -1, 1))
-      const angC = Math.acos(THREE.MathUtils.clamp(new THREE.Vector3().subVectors(pa, pc).dot(e2) / Math.max(1e-12, l1 * l2), -1, 1))
-      this.addVertNormal(ia, n, angA)
-      this.addVertNormal(ib, n, angB)
-      this.addVertNormal(ic, n, angC)
-      this.addEdgeNormal(ia, ib, n)
-      this.addEdgeNormal(ib, ic, n)
-      this.addEdgeNormal(ic, ia, n)
+      const ia = idx[f * 3]!, ib = idx[f * 3 + 1]!, ic = idx[f * 3 + 2]!
+      const ax = pos[ia * 3]!, ay = pos[ia * 3 + 1]!, az = pos[ia * 3 + 2]!
+      const bx = pos[ib * 3]!, by = pos[ib * 3 + 1]!, bz = pos[ib * 3 + 2]!
+      const cx = pos[ic * 3]!, cy = pos[ic * 3 + 1]!, cz = pos[ic * 3 + 2]!
+      const nx = faceN[f * 3]!, ny = faceN[f * 3 + 1]!, nz = faceN[f * 3 + 2]!
+      // 三个角：a 处用 (ab, ac)，b 处用 (ba, bc)，c 处用 (ca, cb)
+      const abx = bx - ax, aby = by - ay, abz = bz - az
+      const acx = cx - ax, acy = cy - ay, acz = cz - az
+      const bax = -abx, bay = -aby, baz = -abz
+      const bcx = cx - bx, bcy = cy - by, bcz = cz - bz
+      const cax = -acx, cay = -acy, caz = -acz
+      const cbx = -bcx, cby = -bcy, cbz = -bcz
+      const wA = cornerAngle(abx, aby, abz, acx, acy, acz)
+      const wB = cornerAngle(bax, bay, baz, bcx, bcy, bcz)
+      const wC = cornerAngle(cax, cay, caz, cbx, cby, cbz)
+      vertN[ia * 3] += nx * wA; vertN[ia * 3 + 1] += ny * wA; vertN[ia * 3 + 2] += nz * wA
+      vertN[ib * 3] += nx * wB; vertN[ib * 3 + 1] += ny * wB; vertN[ib * 3 + 2] += nz * wB
+      vertN[ic * 3] += nx * wC; vertN[ic * 3 + 1] += ny * wC; vertN[ic * 3 + 2] += nz * wC
+      for (let k = 0; k < 3; k++) {
+        const e = this.faceEdges[f * 3 + k]! * 3
+        edgeN[e] += nx; edgeN[e + 1] += ny; edgeN[e + 2] += nz
+      }
     }
     // 顶点伪法线归一化
-    for (let v = 0; v < this.vertN.length / 3; v++) {
-      this.tmp.set(this.vertN[v * 3], this.vertN[v * 3 + 1], this.vertN[v * 3 + 2])
-      if (this.tmp.lengthSq() > 1e-16) this.tmp.normalize()
-      this.vertN[v * 3] = this.tmp.x; this.vertN[v * 3 + 1] = this.tmp.y; this.vertN[v * 3 + 2] = this.tmp.z
-    }
-    // 边界标记：目标区域是**开口面片**（躯干+腿，手臂接入处没有封口），
-    // 落在边界边/边界顶点上的最近点，内外方向无定义 → 符号判不出来，
-    // 这类点一律按「距离 0（贴面/不可判）」处理，绝不误报穿深。
-    for (const [key, count] of this.edgeFaceCount) {
-      if (count >= 2) continue
-      const hi = key % 1e7
-      const lo = Math.floor(key / 1e7)
-      this.vertOnBoundary.add(hi)
-      this.vertOnBoundary.add(lo)
+    for (let v = 0; v < vertN.length; v += 3) {
+      const l = Math.hypot(vertN[v]!, vertN[v + 1]!, vertN[v + 2]!)
+      if (l > 1e-8) { vertN[v] = vertN[v]! / l; vertN[v + 1] = vertN[v + 1]! / l; vertN[v + 2] = vertN[v + 2]! / l }
     }
     // ② 空间网格
     this.cellSize = input.cellSize ?? 0.05
-    const min = new THREE.Vector3(Infinity, Infinity, Infinity)
-    const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity)
-    for (let i = 0; i < this.pos.length; i += 3) {
-      min.x = Math.min(min.x, this.pos[i]); min.y = Math.min(min.y, this.pos[i + 1]); min.z = Math.min(min.z, this.pos[i + 2])
-      max.x = Math.max(max.x, this.pos[i]); max.y = Math.max(max.y, this.pos[i + 1]); max.z = Math.max(max.z, this.pos[i + 2])
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
+    for (let i = 0; i < pos.length; i += 3) {
+      const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!
+      if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z
+      if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z
     }
-    this.gridMin.copy(min)
+    this.gridMin.set(minX, minY, minZ)
     this.gridDim.set(
-      Math.max(1, Math.ceil((max.x - min.x) / this.cellSize) + 1),
-      Math.max(1, Math.ceil((max.y - min.y) / this.cellSize) + 1),
-      Math.max(1, Math.ceil((max.z - min.z) / this.cellSize) + 1),
+      Math.max(1, Math.ceil((maxX - minX) / this.cellSize) + 1),
+      Math.max(1, Math.ceil((maxY - minY) / this.cellSize) + 1),
+      Math.max(1, Math.ceil((maxZ - minZ) / this.cellSize) + 1),
     )
-    const box = new THREE.Box3()
-    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3()
+    const cs = this.cellSize
+    const cells = this.cells
     for (let f = 0; f < this.faceCount; f++) {
-      a.copy(v3(this.pos, this.idx[f * 3]))
-      b.copy(v3(this.pos, this.idx[f * 3 + 1]))
-      c.copy(v3(this.pos, this.idx[f * 3 + 2]))
-      box.setFromPoints([a, b, c])
-      const i0 = this.cellIndex(box.min), i1 = this.cellIndex(box.max)
-      for (let ix = i0.x; ix <= i1.x; ix++) {
-        for (let iy = i0.y; iy <= i1.y; iy++) {
-          for (let iz = i0.z; iz <= i1.z; iz++) {
-            const key = this.cellKey(ix, iy, iz)
-            const list = this.cells.get(key)
-            if (list === undefined) this.cells.set(key, [f])
+      const ia = idx[f * 3]!, ib = idx[f * 3 + 1]!, ic = idx[f * 3 + 2]!
+      const x0 = Math.min(pos[ia * 3]!, pos[ib * 3]!, pos[ic * 3]!)
+      const y0 = Math.min(pos[ia * 3 + 1]!, pos[ib * 3 + 1]!, pos[ic * 3 + 1]!)
+      const z0 = Math.min(pos[ia * 3 + 2]!, pos[ib * 3 + 2]!, pos[ic * 3 + 2]!)
+      const x1 = Math.max(pos[ia * 3]!, pos[ib * 3]!, pos[ic * 3]!)
+      const y1 = Math.max(pos[ia * 3 + 1]!, pos[ib * 3 + 1]!, pos[ic * 3 + 1]!)
+      const z1 = Math.max(pos[ia * 3 + 2]!, pos[ib * 3 + 2]!, pos[ic * 3 + 2]!)
+      const ix0 = Math.floor((x0 - minX) / cs), ix1 = Math.floor((x1 - minX) / cs)
+      const iy0 = Math.floor((y0 - minY) / cs), iy1 = Math.floor((y1 - minY) / cs)
+      const iz0 = Math.floor((z0 - minZ) / cs), iz1 = Math.floor((z1 - minZ) / cs)
+      for (let ix = ix0; ix <= ix1; ix++) {
+        for (let iy = iy0; iy <= iy1; iy++) {
+          for (let iz = iz0; iz <= iz1; iz++) {
+            const key = (ix * 4096 + iy) * 4096 + iz
+            const list = cells.get(key)
+            if (list === undefined) cells.set(key, [f])
             else list.push(f)
           }
         }
       }
     }
-  }
-
-  /**
-   * 沿边邻接把面朝向传播成一致的，返回每片的翻面标记（0/1）。
-   *
-   * 做法：共享一条边的两个面，其共边方向应当相反（定向一致的网格必然如此）。
-   *   方向相同 → 两者朝向不一致 → 翻面标记异或为 1；否则异或为 0。
-   *   以任一面为种子做 BFS 传播（本质是 2-着色）。网格若不可定向则忽略矛盾。
-   */
-  private orientFaces(geoN: Float32Array): Uint8Array {
-    const state = new Int8Array(this.faceCount).fill(-1)
-    const edgeMap = new Map<number, { face: number; dir: number }[]>()
-    for (let f = 0; f < this.faceCount; f++) {
-      const v = [this.idx[f * 3], this.idx[f * 3 + 1], this.idx[f * 3 + 2]]
-      for (let k = 0; k < 3; k++) {
-        const a = v[k], b = v[(k + 1) % 3]
-        const lo = Math.min(a, b), hi = Math.max(a, b)
-        const key = lo * 1e7 + hi
-        const dir = a === lo ? 1 : -1
-        const list = edgeMap.get(key)
-        if (list === undefined) edgeMap.set(key, [{ face: f, dir }])
-        else list.push({ face: f, dir })
-      }
-    }
-    const adj: { face: number; same: boolean }[][] = Array.from({ length: this.faceCount }, () => [])
-    for (const list of edgeMap.values()) {
-      if (list.length !== 2) continue
-      const [x, y] = list
-      adj[x.face].push({ face: y.face, same: x.dir === y.dir })
-      adj[y.face].push({ face: x.face, same: x.dir === y.dir })
-    }
-    const queue: number[] = []
-    for (let f = 0; f < this.faceCount; f++) {
-      if (state[f] !== -1) continue
-      state[f] = 0
-      queue.push(f)
-      while (queue.length > 0) {
-        const cur = queue.pop() as number
-        for (const e of adj[cur]) {
-          const want = state[cur] ^ (e.same ? 1 : 0)
-          if (state[e.face] === -1) { state[e.face] = want; queue.push(e.face) }
-        }
-      }
-    }
-    const flip = new Uint8Array(this.faceCount)
-    for (let f = 0; f < this.faceCount; f++) flip[f] = state[f] === 1 ? 1 : 0
-    return flip
-  }
-
-  private addVertNormal(i: number, n: THREE.Vector3, w: number): void {
-    this.vertN[i * 3] += n.x * w
-    this.vertN[i * 3 + 1] += n.y * w
-    this.vertN[i * 3 + 2] += n.z * w
-  }
-
-  private addEdgeNormal(a: number, b: number, n: THREE.Vector3): void {
-    const lo = Math.min(a, b), hi = Math.max(a, b)
-    const key = lo * 1e7 + hi
-    const cur = this.edgeN.get(key)
-    if (cur === undefined) { this.edgeN.set(key, n.clone()); this.edgeFaceCount.set(key, 1) } else { cur.add(n); this.edgeFaceCount.set(key, (this.edgeFaceCount.get(key) ?? 1) + 1) }
-  }
-
-  /** 该边是不是目标区域的**边界边**（只有一片相邻面）。 */
-  private isBoundaryEdge(a: number, b: number): boolean {
-    const key = Math.min(a, b) * 1e7 + Math.max(a, b)
-    return (this.edgeFaceCount.get(key) ?? 0) < 2
   }
 
   private cellIndex(p: THREE.Vector3): THREE.Vector3 {
@@ -851,12 +903,13 @@ export class CollisionSurface {
   private isBoundaryFeature(face: number, feature: ClosestFeature): boolean {
     const ia = this.idx[face * 3], ib = this.idx[face * 3 + 1], ic = this.idx[face * 3 + 2]
     switch (feature) {
-      case 'vertex-a': return this.vertOnBoundary.has(ia)
-      case 'vertex-b': return this.vertOnBoundary.has(ib)
-      case 'vertex-c': return this.vertOnBoundary.has(ic)
-      case 'edge-ab': return this.isBoundaryEdge(ia, ib)
-      case 'edge-ac': return this.isBoundaryEdge(ia, ic)
-      case 'edge-bc': return this.isBoundaryEdge(ib, ic)
+      case 'vertex-a': return this.vertOnBoundary[ia] === 1
+      case 'vertex-b': return this.vertOnBoundary[ib] === 1
+      case 'vertex-c': return this.vertOnBoundary[ic] === 1
+      // 面片的三条边依次是 (a,b) / (b,c) / (c,a)；edge-ac 与 (c,a) 是同一条边
+      case 'edge-ab': return this.edgeFaceCount[this.faceEdges[face * 3]!]! < 2
+      case 'edge-ac': return this.edgeFaceCount[this.faceEdges[face * 3 + 2]!]! < 2
+      case 'edge-bc': return this.edgeFaceCount[this.faceEdges[face * 3 + 1]!]! < 2
       default: return false
     }
   }
@@ -876,18 +929,18 @@ export class CollisionSurface {
       case 'vertex-a': return v3(this.vertN, ia)
       case 'vertex-b': return v3(this.vertN, ib)
       case 'vertex-c': return v3(this.vertN, ic)
-      case 'edge-ab': return this.edgeNormal(ia, ib)
-      case 'edge-ac': return this.edgeNormal(ia, ic)
-      case 'edge-bc': return this.edgeNormal(ib, ic)
+      case 'edge-ab': return this.edgeNormal(this.faceEdges[face * 3]!)
+      case 'edge-ac': return this.edgeNormal(this.faceEdges[face * 3 + 2]!)
+      case 'edge-bc': return this.edgeNormal(this.faceEdges[face * 3 + 1]!)
       default: return v3(this.faceN, face)
     }
   }
 
-  private edgeNormal(a: number, b: number): THREE.Vector3 {
-    const lo = Math.min(a, b), hi = Math.max(a, b)
-    const n = this.edgeN.get(lo * 1e7 + hi)
-    if (n === undefined || n.lengthSq() < 1e-16) return v3(this.faceN, 0)
-    return n.clone().normalize()
+  private edgeNormal(id: number): THREE.Vector3 {
+    const e = id * 3
+    const x = this.edgeN[e]!, y = this.edgeN[e + 1]!, z = this.edgeN[e + 2]!
+    if (x * x + y * y + z * z < 1e-16) return v3(this.faceN, 0)
+    return new THREE.Vector3(x, y, z).normalize()
   }
 
   /**
@@ -1053,12 +1106,13 @@ export class CollisionSurface {
 
   /** Möller–Trumbore：射线命中第 f 个面片的距离（未命中返回 null）。 */
   private rayFaceT(p: THREE.Vector3, dir: THREE.Vector3, f: number): number | null {
-    const ia = this.idx[f * 3], ib = this.idx[f * 3 + 1], ic = this.idx[f * 3 + 2]
-    const a = v3(this.pos, ia)
-    const e1 = new THREE.Vector3().subVectors(v3(this.pos, ib), a)
-    const e2 = new THREE.Vector3().subVectors(v3(this.pos, ic), a)
-    const h = new THREE.Vector3().crossVectors(dir, e2)
-    const det = e1.dot(h)
+    const ia = this.idx[f * 3]!, ib = this.idx[f * 3 + 1]!, ic = this.idx[f * 3 + 2]!
+    const pos = this.pos
+    const ax = pos[ia * 3]!, ay = pos[ia * 3 + 1]!, az = pos[ia * 3 + 2]!
+    const e1x = pos[ib * 3]! - ax, e1y = pos[ib * 3 + 1]! - ay, e1z = pos[ib * 3 + 2]! - az
+    const e2x = pos[ic * 3]! - ax, e2y = pos[ic * 3 + 1]! - ay, e2z = pos[ic * 3 + 2]! - az
+    const hx = dir.y * e2z - dir.z * e2y, hy = dir.z * e2x - dir.x * e2z, hz = dir.x * e2y - dir.y * e2x
+    const det = e1x * hx + e1y * hy + e1z * hz
     if (Math.abs(det) < 1e-12) return null
     const inv = 1 / det
     // ⚠ s 必须是「射线原点 − 顶点 a」（不是 a − 原点）。早先写成 subVectors(a, p)，
@@ -1066,13 +1120,13 @@ export class CollisionSurface {
     //   于是 raycast 恒 null → profile() 恒 null → depth() 恒 0、gap() 恒 Infinity，
     //   穿深门禁全线报「无穿模」。q 的叉乘顺序与 s 的符号是配套的，两个一起写反时
     //   q 恰好抵消成正确值、只有 u 反，所以当时 v / t 看着是对的，掩盖了问题。
-    const s = new THREE.Vector3().subVectors(p, a)
-    const u = inv * s.dot(h)
+    const sx = p.x - ax, sy = p.y - ay, sz = p.z - az
+    const u = inv * (sx * hx + sy * hy + sz * hz)
     if (u < 0 || u > 1) return null
-    const q = new THREE.Vector3().crossVectors(s, e1)
-    const vv = inv * dir.dot(q)
+    const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x
+    const vv = inv * (dir.x * qx + dir.y * qy + dir.z * qz)
     if (vv < 0 || u + vv > 1) return null
-    const tt = inv * e2.dot(q)
+    const tt = inv * (e2x * qx + e2y * qy + e2z * qz)
     return tt > 1e-7 ? tt : null
   }
 

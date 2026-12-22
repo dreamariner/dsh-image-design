@@ -28,6 +28,7 @@ import {
   type JointName, type Side,
 } from './body.ts'
 import { makeHandFrame, type HandFrame } from './ik.ts'
+import type { MeshSelfContact } from './selfcontact.ts'
 import { EllipsoidSegment, measureSegmentRadii, measureRadialProfile, type RadialProfile } from './contact.ts'
 import { BodyCloud, type CloudPartDef } from './sphere-cloud.ts'
 import type { JointRotations } from './poses.ts'
@@ -88,6 +89,23 @@ export interface MannequinGeometry {
   capability?(): Capability | null
   /** 应用姿势（模型空间）并返回指定顶点的蒙皮后位置（xyz 连续）。 */
   applyPose(joints: JointRotations, root: Vec3, verts: number[], extras?: PoseExtras): Float32Array
+  /**
+   * **试摆**：按给定姿势蒙皮一批顶点，用完把骨位逐位还原（不留痕迹）。
+   *
+   * 肘位解析器按网格给候选打分时要在求解中途试摆别的肘位。试摆不能改动宿主状态：
+   * 后面的腿链读的是实时骨位，试摆留下的「半新半旧」姿势会让整条求解路径的行为
+   * 变样（实测 100 组 fuzz：落定 100 → 98、硬接触变差）。宿主给不出就不做网格打分。
+   */
+  trialPose?(
+    joints: JointRotations, root: Vec3, verts: number[], extras?: PoseExtras,
+    /** 骨架停在试摆姿势的这段时间里执行（读候选骨位、重解 IK）；返回后骨位才还原。 */
+    during?: () => void,
+  ): Float32Array
+  /**
+   * 网格级自碰撞窄相（issue 010 Phase 3 前置）。宿主给不出就返回 null，求解器退回
+   * 纯代理口径（行为不变）。同一个实例可以跨姿势复用（拓扑与姿势无关）。
+   */
+  selfContact?(): MeshSelfContact | null
 }
 
 /** 体段规格：球云（拆上下两半）与锚点代理（整段）。 */
@@ -700,11 +718,58 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
     return out
   }
 
+  // 趾顶点按脚缓存（rebind 时清空：体型 morph 会换主导骨归属）。趾关节的接触判据用。
+  let toeProbeCache = new Map<'footL' | 'footR', number[]>()
+  const toeProbes = (id: 'footL' | 'footR'): number[] => {
+    const cached = toeProbeCache.get(id)
+    if (cached !== undefined) return cached
+    const prefix = id === 'footL' ? 'mixamorigLeftToe' : 'mixamorigRightToe'
+    const out: number[] = []
+    for (let i = 0; i < geom.bodyVertexCount; i++) {
+      const b = geom.dominantBone(i)
+      if (b.startsWith(prefix) && /\d$/.test(b)) out.push(i)
+    }
+    toeProbeCache.set(id, out)
+    return out
+  }
+
   return {
     binding,
     applyPose: (joints, root, verts, extras) => geom.applyPose(joints, root, verts, extras),
+    // 试摆：摆过去蒙皮、摆回来。骨的局部朝向与髋部位移都要存（applyRigPose 会写
+    // 关节骨、躯干分摊骨、扭转骨与指骨），还原后整棵树重算一次世界矩阵。
+    trialPose: (
+      joints: JointRotations, root: Vec3, verts: number[], extras?: PoseExtras, during?: () => void,
+    ): Float32Array => {
+      const seen = new Set<THREE.Object3D>()
+      const saved: { o: THREE.Object3D; q: THREE.Quaternion; p: THREE.Vector3 }[] = []
+      const keep = (o: THREE.Object3D | undefined): void => {
+        if (o === undefined || seen.has(o)) return
+        seen.add(o)
+        saved.push({ o, q: o.quaternion.clone(), p: o.position.clone() })
+      }
+      for (const o of binding.bones.values()) keep(o)
+      for (const o of binding.byName.values()) keep(o)
+      const out = geom.applyPose(joints, root, verts, extras)
+      during?.()
+      for (const s of saved) {
+        s.o.quaternion.copy(s.q)
+        s.o.position.copy(s.p)
+      }
+      let top: THREE.Object3D | null = binding.byName.get(BONE.hips) ?? null
+      while (top !== null && top.parent !== null) top = top.parent
+      top?.updateMatrixWorld(true)
+      return out
+    },
+    selfContact: () => geom.selfContact?.() ?? null,
+    bindVertexAt: (i: number) => {
+      const p = geom.bindPositions
+      if (i < 0 || i * 3 + 2 >= p.length) return null
+      return { x: p[i * 3]!, y: p[i * 3 + 1]!, z: p[i * 3 + 2]! }
+    },
     groundVerts: () => geom.groundVerts?.() ?? derived.groundVerts,
     legProbes: (side) => geom.legProbes?.(side) ?? legProbes(side),
+    toeProbes: (id) => toeProbes(id),
     bodyMass: () => geom.bodyMass?.() ?? null,
     capability: () => geom.capability?.() ?? null,
     boneAt: (name) => geom.boneAt(name),
@@ -740,6 +805,7 @@ export function createSolverHost(geom: MannequinGeometry, binding: RigBinding): 
       else geom.bindPositions = positions.slice()
       derived = rebuild()
       legProbeCache = new Map()
+      toeProbeCache = new Map()
     },
   }
 }

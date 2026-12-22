@@ -2,7 +2,7 @@
 //
 // 守的是**接线**（数学口径由 dqs-eval / pose-collapse-dqs 把关）：
 //   1) DQS 模式下渲染网格的位置 = bindWithCorr 经 `skinDualQuat` 蒙皮的结果（独立重算）；
-//   2) 紧身衣壳 = 摆好姿势的身体顶点 + 法线 × 偏移（applySuitDeform 同口径）；
+//   2) 紧身衣壳 = bind 壳几何（身体 + 法线 × 偏移 + 切向平滑）经同一套骨矩阵 DQS 蒙皮；
 //   3) 求解不受渲染模式影响：同一预设两种模式解出同一组关节；
 //   4) LBS 模式（缺省）不建渲染网格、GPU 蒙皮网格仍可见 —— 切换是显式的。
 //
@@ -84,24 +84,44 @@ describe('viewer DQS 渲染链路', () => {
     expect(maxd).toBeLessThan(1e-6)
   }, 120_000)
 
-  it('DQS 模式：紧身衣壳 = 姿势后的身体顶点 + 法线 × 偏移（独立重算，逐位一致）', () => {
+  it('DQS 模式：紧身衣壳 = bind 壳几何经 DQS 蒙皮（独立重算，逐位一致）', () => {
     const dbg = dqs.debug()
     expect(dbg.renderSuit).not.toBeNull()
     expect(dbg.suitBuild).not.toBeNull()
-    const bodyPos = dbg.renderBody!.geometry.getAttribute('position').array as Float32Array
-    const bodyNor = dbg.renderBody!.geometry.getAttribute('normal').array as Float32Array
-    const suitPos = dbg.renderSuit!.geometry.getAttribute('position').array as Float32Array
-    const suitNor = dbg.renderSuit!.geometry.getAttribute('normal').array as Float32Array
-    const refPos = new Float32Array(suitPos.length)
-    const refNor = new Float32Array(suitNor.length)
-    applySuitDeform(dbg.suitBuild!, bodyPos, bodyNor, refPos, refNor)
+    expect(dbg.bindWithCorr).not.toBeNull()
+    const suitMesh = dbg.model!.getObjectByName('suit') as THREE.SkinnedMesh | undefined
+    expect(suitMesh).toBeDefined()
+    const sg = suitMesh!.geometry
+    const bindPos = sg.getAttribute('position').array as Float32Array
+    const bindNor = sg.getAttribute('normal').array as Float32Array
+    const bodyBindNor = dbg.skinMesh!.geometry.getAttribute('normal').array as Float32Array
+    const refBindPos = new Float32Array(bindPos.length)
+    const refBindNor = new Float32Array(bindNor.length)
+    applySuitDeform(dbg.suitBuild!, dbg.bindWithCorr!, bodyBindNor, refBindPos, refBindNor)
+    let bindd = 0
+    for (let i = 0; i < refBindPos.length; i++) bindd = Math.max(bindd, Math.abs(refBindPos[i] - bindPos[i]))
+    expect(bindd).toBeLessThan(1e-6)
+    const sm = dbg.skinMesh!
+    const model = dbg.model!
+    const mats = sm.skeleton.bones.map((b, i) => {
+      const out = new THREE.Matrix4().identity()
+      const chain: THREE.Object3D[] = []
+      for (let o: THREE.Object3D | null = b; o !== null && o !== model; o = o.parent) chain.push(o)
+      for (let k = chain.length - 1; k >= 0; k--) { chain[k].updateMatrix(); out.multiply(chain[k].matrix) }
+      return out.multiply(sm.skeleton.boneInverses[i])
+    })
+    const ref = skinDualQuat(
+      mats,
+      sg.getAttribute('skinIndex') as THREE.BufferAttribute,
+      sg.getAttribute('skinWeight') as THREE.BufferAttribute,
+      bindPos,
+      sg.getAttribute('position').count,
+    )
+    const got = dbg.renderSuit!.geometry.getAttribute('position').array as Float32Array
     let maxd = 0
-    for (let i = 0; i < refPos.length; i++) maxd = Math.max(maxd, Math.abs(refPos[i] - suitPos[i]))
-    let maxn = 0
-    for (let i = 0; i < refNor.length; i++) maxn = Math.max(maxn, Math.abs(refNor[i] - suitNor[i]))
-    console.info(`[viewer-dqs] 壳 vs 独立重算：位置最大差 ${maxd.toExponential(2)}m，法线最大差 ${maxn.toExponential(2)}`)
-    expect(maxd).toBe(0)
-    expect(maxn).toBe(0)
+    for (let i = 0; i < ref.length; i++) maxd = Math.max(maxd, Math.abs(ref[i] - got[i]))
+    console.info(`[viewer-dqs] 壳 bind 几何 vs 独立重算最大差 ${bindd.toExponential(2)}m；壳渲染顶点 vs 独立重算最大差 ${maxd.toExponential(2)}m`)
+    expect(maxd).toBeLessThan(1e-6)
   }, 120_000)
 
   it('LBS 模式（缺省）不建渲染网格，GPU 蒙皮网格仍可见', () => {

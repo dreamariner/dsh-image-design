@@ -44,7 +44,7 @@
 
 import type { PoseTargets, Vec3 } from './solver.ts'
 import type { BodyMetrics } from './targets.ts'
-import { robustAcceleration, type TrackPoint } from './gait.ts'
+import { planarHull, planarMargin, projectOntoPlanes, robustAcceleration, zmpConsistentCom, type HalfPlane, type PlanarPoint, type TrackPoint } from './gait.ts'
 import type { Clip, ClipKeyframe } from './clips.ts'
 
 // ── 解析 ─────────────────────────────────────────────────────────────
@@ -759,10 +759,33 @@ export interface BvhClipSource {
   mapping: Partial<Record<BvhSemantic, string>>
   /** 各侧接触段。 */
   contacts: Record<'Left' | 'Right', BvhContactSegment[]>
-  /** 运动学质心轨迹（逐源帧，模型空间，米；诊断与门禁用）。 */
+  /** 质心轨迹（逐源帧，模型空间，米）：`comAccel` 就是它的稳健差分；诊断与门禁用。 */
   com: TrackPoint[]
+  /**
+   * 质心口径：`kinematic` = 重定向几何按人体测量学占比加权的运动学质心（重定向的缺省）；
+   * `solver` = 求解器逐帧落定后量出来的质心（`applySolvedCom` 换的）。
+   */
+  comSource?: 'kinematic' | 'solver'
+  /** 换口径前的那条运动学质心轨迹（`applySolvedCom` 首次调用时存下；`clearSolvedCom` 还原用）。 */
+  comKinematic?: TrackPoint[]
   /** 质心加速度里被中值滤波判成跳变的帧（钉地锚切换等；诊断用）。 */
   comAccelJumpFrames: number[]
+  /** 骨盆轨迹的动态一致性修正（ZMP 落进支撑多边形）的诊断；没跑修正时为 undefined。 */
+  zmp?: {
+    /** 外层迭代轮数。 */
+    passes: number
+    /** 修正**前**（原始片段）ZMP 落出支撑多边形的帧数（片段层运动学口径）。 */
+    negativeInitial: number
+    /** 修正**后**（实际落地的质心轨迹）ZMP 落出的帧数。 */
+    negativeActual: number
+    /** 修正前 / 后的最小裕度（米，负 = 落出）。 */
+    minMarginInitialM: number
+    minMarginActualM: number
+    /** 根位水平修正量的最大值（米；最后一次修正）。 */
+    maxDeltaM: number
+    /** 逐帧根位水平修正量（米；最后一次修正）。 */
+    delta: PlanarPoint[]
+  }
 }
 
 /** 意图片段（clips.ts 的 Clip + 动捕来源诊断）。 */
@@ -809,6 +832,22 @@ export interface BvhContactOptions {
    * 太小（≤2）会让可达域修正量在核心边界跳变（根位单帧跳 5~7cm）。
    */
   pinBlendFrames?: number
+  /**
+   * 可达域基线改用「绕钉点的圆弧」逐帧下沉量（默认 false = 常数基线）。量过之前只在实验里开。
+   */
+  reachArc?: boolean
+  /**
+   * 悬停判据：脚几乎不动（水平速度 ≤ hoverSpeedMps，默认 0.2 m/s）连续 hoverMinFrames
+   * 帧（默认 12 = 100ms）、高度不变（离散 ≤ 1.5cm）且离标定地面不超过 hoverMaxM
+   * （默认 8cm），就判成**站在局部地面上**（地面标定误差 / 小台阶），按该高度重算离地。
+   *
+   * 实测（walk 右脚 f206..f266）：整只脚悬在标定地面上方 4.5cm 一动不动 0.5 秒，
+   * 接触检测因为 4cm 的进入阈值全程没认出来 ⇒ 这 0.5 秒既不钉地也没有可达域约束，
+   * 根位在 f209 / f256 两次跳变。故意抬着不动的脚通常高于 8cm，不会被误判。
+   */
+  hoverSpeedMps?: number
+  hoverMaxM?: number
+  hoverMinFrames?: number
 }
 
 export interface RetargetOptions {
@@ -832,6 +871,40 @@ export interface RetargetOptions {
   rest?: RetargetRest
   /** 是否跳过首帧 T-pose（默认 true；关掉只用于对照）。 */
   skipLeadingTPose?: boolean
+  /**
+   * 骨盆轨迹的动态一致性修正（issue 010 Phase 5 余项；默认开）。
+   *
+   * 只对**位移型**动作（根位平均速度 ≥ 0.3 m/s：走 / 跑）生效 —— 原地动作的质心本来就
+   * 站在支撑多边形里，判据走静态平衡。
+   */
+  zmp?: {
+    /**
+     * 骨盆轨迹的动态一致性修正（ZMP 落进支撑多边形）。**默认关**：实测只在小幅改善片段层
+     * 落出帧的同时把 walk 的根位单帧步长顶到连续性门限边上（30.4 / 30.7mm），多轮还会让
+     * run 变差（见 issue 010「量过又撤回」一节）。要试就显式开。
+     */
+    enabled?: boolean
+    /** 支撑多边形内缩（米，默认 0.02）。 */
+    insetM?: number
+    /** 外层轮数（默认 2）。 */
+    passes?: number
+    /** 约束提前量（帧，默认 0）。 */
+    lookahead?: number
+    /** 修正量逐帧步长上限（米，默认 0.004）。 */
+    maxStepM?: number
+  }
+  /**
+   * 单脚支撑多边形相对踝目标的尺寸（米；默认取本模型求解器实测多边形的最小包络）：
+   * 脚跟向后 / 脚尖向前 / 半宽。脚掌翘起超过 10° 的滚动帧另用 pitched*。
+   */
+  footprint?: {
+    backM?: number; forwardM?: number; halfWidthM?: number
+    pitchedBackM?: number; pitchedForwardM?: number
+    /** 提踵时前掌多边形从跖趾球到趾尖的长度（米）。 */
+    toeLenM?: number
+    /** 跖趾球离地不超过这么多就算「趾还在面上」（米）。 */
+    toeContactM?: number
+  }
 }
 
 const SIDE_OF: Record<'L' | 'R', 'Left' | 'Right'> = { L: 'Left', R: 'Right' }
@@ -1005,6 +1078,9 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     mergeGapFrames: opts.contact?.mergeGapFrames ?? 3,
     plantLiftM: opts.contact?.plantLiftM ?? 0.12,
     coreClearanceM: opts.contact?.coreClearanceM ?? 0.04,
+    hoverSpeedMps: opts.contact?.hoverSpeedMps ?? 0.2,
+    hoverMaxM: opts.contact?.hoverMaxM ?? 0.08,
+    hoverMinFrames: opts.contact?.hoverMinFrames ?? 12,
   }
   if (!(cfg.exitM > cfg.enterM)) throw new Error('BVH 重定向：接触退出阈值必须大于进入阈值')
 
@@ -1172,6 +1248,31 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     R: Math.abs(meas.sideMinY.R - meas.floorY) * scaleLeg <= cfg.plantLiftM,
   }
 
+  // 悬停 → 局部地面偏移（见 BvhContactOptions.hoverSpeedMps 的说明）
+  const HOVER_PAD = 20
+  const localFloor: Record<'L' | 'R', number[]> = { L: new Array(n).fill(0), R: new Array(n).fill(0) }
+  for (const side of ['L', 'R'] as const) {
+    let runStart = -1
+    for (let i = 0; i <= n; i++) {
+      const still = i < n && raw[i]!.speed[side] <= cfg.hoverSpeedMps
+      if (still && runStart < 0) runStart = i
+      if (!still && runStart >= 0) {
+        const end = i - 1
+        const from = runStart
+        runStart = -1
+        if (end - from + 1 < cfg.hoverMinFrames) continue
+        const sorted = raw.slice(from, end + 1).map((r) => r.clearance[side]).sort((a, b) => a - b)
+        const med = sorted[sorted.length >> 1]!
+        const spread = sorted[sorted.length - 1]! - sorted[0]!
+        if (med < 0.005 || med > cfg.hoverMaxM || spread > 0.015) continue
+        for (let k = Math.max(0, from - HOVER_PAD); k <= Math.min(n - 1, end + HOVER_PAD); k++) {
+          localFloor[side][k] = med
+        }
+      }
+    }
+  }
+  /** 离地（按局部地面修正后的值）：接触检测全部走这个口径。 */
+  const clearanceAt = (side: 'L' | 'R', i: number): number => raw[i]!.clearance[side] - localFloor[side][i]!
   // 接触检测（滞回 + 合并 + 短段丢弃 + 平足核心）
   const contacts: Record<'Left' | 'Right', BvhContactSegment[]> = { Left: [], Right: [] }
   /** 钉地段（核心帧，脚位固定）。 */
@@ -1184,8 +1285,8 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     let inContact = false
     for (let i = 0; i < n; i++) {
       if (!inContact) {
-        if (raw[i].clearance[side] <= cfg.enterM && raw[i].speed[side] <= cfg.maxSpeedMps) inContact = true
-      } else if (raw[i].clearance[side] > cfg.exitM) {
+        if (clearanceAt(side, i) <= cfg.enterM && raw[i]!.speed[side] <= cfg.maxSpeedMps) inContact = true
+      } else if (clearanceAt(side, i) > cfg.exitM) {
         inContact = false
       }
       mask[i] = inContact
@@ -1209,7 +1310,7 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     for (const seg of merged) {
       if (seg.end - seg.start + 1 < cfg.minFrames) continue
       let maxClear = 0
-      for (let i = seg.start; i <= seg.end; i++) maxClear = Math.max(maxClear, raw[i].clearance[side])
+      for (let i = seg.start; i <= seg.end; i++) maxClear = Math.max(maxClear, clearanceAt(side, i))
       // 核心帧（钉地）= 接触段里「离地 ≤ coreClearanceM」**且**「脚掌放平（|tilt| ≤
       // flatPitchDeg，tilt = 足的世界仰角相对静息的偏差）」的**最长连续**区间。
       //
@@ -1221,7 +1322,7 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
       //   coreClearanceM 默认取进入阈值 4cm（必须 ≤ enterM，否则等于没约束）。
       const coreIdx: number[] = []
       for (let i = seg.start; i <= seg.end; i++) {
-        if (raw[i].clearance[side] <= cfg.coreClearanceM) coreIdx.push(i)
+        if (clearanceAt(side, i) <= cfg.coreClearanceM) coreIdx.push(i)
       }
       const flatIdx = coreIdx.filter((i) => Math.abs(raw[i].tilt[side]) <= cfg.flatPitchDeg)
       let coreStart: number
@@ -1244,7 +1345,7 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
         // （求解器按世界水平摆脚），所以 pitch 大小无所谓，离地高度才有所谓。
         let bestI = seg.start
         for (let i = seg.start; i <= seg.end; i++) {
-          if (raw[i].clearance[side] < raw[bestI].clearance[side]) bestI = i
+          if (clearanceAt(side, i) < clearanceAt(side, bestI)) bestI = i
         }
         coreStart = bestI
         coreEnd = bestI
@@ -1289,6 +1390,8 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
   // 可达域内（BVH 腿长与模型腿长按比例缩放）。
   const freeRoot: Vec3[] = []
   const freeAnkle: Record<'L' | 'R', Vec3[]> = { L: [], R: [] }
+  /** BVH 趾关节（跖趾球）的模型空间轨迹（未钉地、未平滑；脚掌前掌支撑多边形按它定位）。 */
+  const freeToe: Record<'L' | 'R', Vec3[]> = { L: [], R: [] }
   const wristPos: Record<'L' | 'R', Vec3[]> = { L: [], R: [] }
   const upperDir: Record<'L' | 'R', Vec3[]> = { L: [], R: [] }
   const handForward: Record<'L' | 'R', Vec3[]> = { L: [], R: [] }
@@ -1321,6 +1424,7 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     for (const side of ['L', 'R'] as const) {
       const ankleRel = scale(toModel(sub(r.ankle[side], r.hips)), scaleLeg)
       freeAnkle[side].push(add(root, ankleRel))
+      freeToe[side].push(add(root, scale(toModel(sub(r.toe[side], r.hips)), scaleLeg)))
       let upperRaw = norm(toModel(sub(r.elbow[side], r.shoulder[side])))
       const foreRaw = norm(toModel(sub(r.wrist[side], r.elbow[side])))
       // 腕目标锚在**本模型自己的肩**上（下面 wristW = shoulder + wristRel），手臂向量
@@ -1524,6 +1628,8 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     L: new Array(n).fill(null),
     R: new Array(n).fill(null),
   }
+  /** 钉点权重（核心帧 1、过渡帧 smoothstep、自由帧 0）：动态一致性修正按「1 − w」平移踝目标。 */
+  const pinW: Record<'L' | 'R', number[]> = { L: new Array(n).fill(0), R: new Array(n).fill(0) }
   for (const side of ['L', 'R'] as const) {
     for (const seg of contacts[SIDE_OF[side]]) {
       const pin = seg.pin
@@ -1531,23 +1637,33 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
         pinOut[side][i] = pin
         pitchOut[side][i] = undefined
         pinProj[side][i] = { pin, w: 1 }
+        pinW[side][i] = 1
       }
-      const fromPin = (i: number, k: number): void => {
+      // 提踵（核心帧按真实踝抬升量抬高钉点 + 带 BVH 的踝俯仰角）**试过一轮，没采纳**
+      // （2026-12-13）：run 的 ZMP 负帧 70/86 → 16/86，但 walk 的 p10 从 −176mm 退到
+      // −324mm —— 投影不再钳住骨盆之后，支撑末期质心跑到脚尖前方 9cm 以外（真人在
+      // 这一刻质心只领先踝 15~20cm，靠骨盆旋转与趾关节蹬地补上）。两头不能兼顾就先
+      // 回到平脚钉地，根因与数据记在 issue 010 的 Phase 5 余项一节。
+      const fromPin = (i: number, k: number, edge: number): void => {
         const u = smoothstep((alpha - k + 1) / (alpha + 1))
         const free = freeAnkle[side][i]
-        pinOut[side][i] = add(scale(free, 1 - u), scale(pin, u))
+        // 过渡的端点是**核心边界那一帧实际的钉点**（核心帧可能带提踵抬升），不是平脚钉点：
+        // 用平脚钉点过渡会在核心边界上凭空多出一次「提踵高度」的竖直跳变。
+        const edgePin = pinOut[side][edge] ?? pin
+        pinOut[side][i] = add(scale(free, 1 - u), scale(edgePin, u))
         pitchOut[side][i] = undefined
-        pinProj[side][i] = { pin, w: u }
+        pinProj[side][i] = { pin: edgePin, w: u }
+        pinW[side][i] = u
       }
       for (let k = 1; k <= alpha; k++) {
         const i = seg.coreStart - k
         if (i < 0) break
-        fromPin(i, k)
+        fromPin(i, k, seg.coreStart)
       }
       for (let k = 1; k <= alpha; k++) {
         const i = seg.coreEnd + k
         if (i >= n) break
-        fromPin(i, k)
+        fromPin(i, k, seg.coreEnd)
       }
     }
   }
@@ -1601,20 +1717,83 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     .map((p, i) => sub(p, rootFree[i]!).y)
     .filter((_, i) => (pinProj.L[i] !== null || pinProj.R[i] !== null) && Math.abs(sub(reachFirst[i]!, rootFree[i]!).y) > 1e-4)
   const baseDrop = corrYs.length > 0 ? median(corrYs) : 0
-  const rootS = projectReach(rootFree.map((p) => ({ x: p.x, y: p.y + baseDrop, z: p.z })))
-
-  const ankleOut: Record<'L' | 'R', Vec3[]> = {
-    L: freeAnkle.L.map((p, i) => ({ ...(pinOut.L[i] ?? p) })),
-    R: freeAnkle.R.map((p, i) => ({ ...(pinOut.R[i] ?? p) })),
+  /**
+   * 逐帧基线（`contact.reachArc`）：让髋落到「绕钉点的圆弧」上所需的下沉量。
+   *
+   * 常数基线只吃掉中位那部分，支撑两端仍要靠钳制把骨盆往下拉 5~7cm，再在 8 帧里弹回去。
+   * 圆弧基线按**每一帧**的需求算（髋高 − √(可达半径² − 水平距离²)），支撑两端的骨盆自然
+   * 压低、支撑中点自然抬高，整段是一条光滑曲线，钳制几乎不再动作。
+   */
+  const arcBaseline = (): number[] => {
+    const reach = 0.97 * (m.thighLen + m.shinLen)
+    const need: Array<number | null> = new Array(n).fill(null)
+    for (let i = 0; i < n; i++) {
+      let best = -Infinity
+      for (const side of ['L', 'R'] as const) {
+        const pp = pinProj[side][i]
+        if (pp === null) continue
+        const hip = add(rootFree[i]!, rotateY(restHipOffset[side], yawS[i]!))
+        const x = Math.hypot(hip.x - pp.pin.x, hip.z - pp.pin.z)
+        if (x >= reach) continue
+        // 按钉点权重缩放：脚还没钉实（过渡帧）时「假如钉在这儿要沉多少」没有意义，
+        // 而且离得越远需求越大（实测过渡首帧需求冲到 30cm，根位单帧 43mm）。
+        const drop = (hip.y - pp.pin.y - Math.sqrt(reach * reach - x * x)) * pp.w
+        if (drop > best) best = drop
+      }
+      need[i] = best > -Infinity ? Math.max(0, best) : null
+    }
+    const out = new Array<number>(n).fill(0)
+    const first = need.findIndex((v) => v !== null)
+    if (first < 0) return out
+    // 没有钉点的帧（腾空 / 片段首尾）：两侧最近的「需求」之间线性过渡，首尾保持端值。
+    for (let j = 0; j <= first; j++) out[j] = need[first]!
+    let prev = first
+    for (let i = first + 1; i < n; i++) {
+      if (need[i] === null) continue
+      const a = need[prev]!
+      const b = need[i]!
+      for (let j = prev + 1; j < i; j++) out[j] = a + ((b - a) * (j - prev)) / (i - prev)
+      out[i] = b
+      prev = i
+    }
+    for (let j = prev + 1; j < n; j++) out[j] = need[prev]!
+    // 轻度低通（两遍 [1,2,1]）：钉点出现 / 消失那一帧的需求是台阶，圆一下角。
+    let cur = out
+    for (let pass = 0; pass < 2; pass++) {
+      const next = [...cur]
+      for (let i = 0; i < n; i++) {
+        const a = cur[Math.max(0, i - 1)]!
+        const b = cur[i]!
+        const c = cur[Math.min(n - 1, i + 1)]!
+        next[i] = (a + 2 * b + c) / 4
+      }
+      cur = next
+    }
+    return cur
   }
+  const arcDrop = opts.contact?.reachArc ? arcBaseline() : null
+  let rootS = projectReach(
+    arcDrop !== null
+      ? rootFree.map((p, i) => ({ x: p.x, y: p.y - arcDrop[i]!, z: p.z }))
+      : rootFree.map((p) => ({ x: p.x, y: p.y + baseDrop, z: p.z })),
+  )
+
   // 地面钳制：脚踝目标永远不低于「地面 + 踝高」（脚底不穿地）。自由帧里 BVH 的
   // 踝可能略低于该高度（转换数据的标定误差），钳一下只影响几毫米的摆动腿。
   const ankleFloor = m.groundY + m.ankleHeight
-  for (const side of ['L', 'R'] as const) {
-    for (let i = 0; i < n; i++) {
-      if (ankleOut[side][i].y < ankleFloor) ankleOut[side][i] = { ...ankleOut[side][i], y: ankleFloor }
+  const buildAnkleOut = (): Record<'L' | 'R', Vec3[]> => {
+    const out: Record<'L' | 'R', Vec3[]> = {
+      L: freeAnkle.L.map((p, i) => ({ ...(pinOut.L[i] ?? p) })),
+      R: freeAnkle.R.map((p, i) => ({ ...(pinOut.R[i] ?? p) })),
     }
+    for (const side of ['L', 'R'] as const) {
+      for (let i = 0; i < n; i++) {
+        if (out[side][i].y < ankleFloor) out[side][i] = { ...out[side][i], y: ankleFloor }
+      }
+    }
+    return out
   }
+  let ankleOut = buildAnkleOut()
 
   // inPlace：**整帧平移**（根 / 脚 / 手 / 头一起减去该帧根位的水平分量）。
   //
@@ -1664,7 +1843,7 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     return add(add(hip, scale(dir, along)), scale(perp, h))
   }
   const midOf = (a: Vec3, b: Vec3): Vec3 => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 })
-  const comTrack: TrackPoint[] = rootS.map((root, i) => {
+  const comOf = (): TrackPoint[] => rootS.map((root, i) => {
     const chest = midOf(shoulderTrack.L[i]!, shoulderTrack.R[i]!)
     const segs: Array<{ p: Vec3; m: number }> = [
       { p: midOf(root, chest), m: 0.467 },
@@ -1693,61 +1872,271 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
     return { x: com.x / total, y: com.y / total, z: com.z / total }
   })
 
+  let comTrack = comOf()
+
   // 组装意图
   // 质心加速度：取**运动学质心轨迹**的稳健差分（gait.ts：中值滤波抹掉钉地锚切换处的
   // 跳变，再低通、再差分、最后按 8 m/s² 封顶）。
   // 上一批量的是骨盆根位（低通 + ±6 帧窗口二阶差分），实测 walk 的 ZMP 裕度长尾
   // p10 −335mm —— 根 ≠ 质心，且根位在钉地锚切换处有跳变。
-  const comAccelTrack = robustAcceleration(comTrack, parsed.frameTime)
-  const comAccel = comAccelTrack.accel
   // 根位平均速度（m/s）：判「位移型动作」用（时长按动作帧计）。
   const rootPath = rootS.slice(1).reduce((acc, p, k) => acc + Math.hypot(p.x - rootS[k].x, p.z - rootS[k].z), 0)
   const meanRootSpeed = rootPath / Math.max(1e-6, (n - 1) * parsed.frameTime)
 
-  const targets: PoseTargets[] = []
-  for (let i = 0; i < n; i++) {
-    const eff: PoseTargets['effectors'] = {
-      handL: { pos: wristPos.L[i], forward: handForward.L[i], normal: handNormal.L[i], upperDir: upperDir.L[i] },
-      handR: { pos: wristPos.R[i], forward: handForward.R[i], normal: handNormal.R[i], upperDir: upperDir.R[i] },
-      footL: pitchOut.L[i] === undefined ? { pos: ankleOut.L[i] } : { pos: ankleOut.L[i], pitchDeg: pitchOut.L[i]! },
-      footR: pitchOut.R[i] === undefined ? { pos: ankleOut.R[i] } : { pos: ankleOut.R[i], pitchDeg: pitchOut.R[i]! },
+  /** 组装逐帧意图（n 帧，顺序同帧号）；`accel` 是各帧的质心水平加速度（动态平衡帧才写）。 */
+  const assembleTargets = (accel: TrackPoint[]): PoseTargets[] => {
+    const targets: PoseTargets[] = []
+    for (let i = 0; i < n; i++) {
+      const eff: PoseTargets['effectors'] = {
+        handL: { pos: wristPos.L[i], forward: handForward.L[i], normal: handNormal.L[i], upperDir: upperDir.L[i] },
+        handR: { pos: wristPos.R[i], forward: handForward.R[i], normal: handNormal.R[i], upperDir: upperDir.R[i] },
+        footL: pitchOut.L[i] === undefined ? { pos: ankleOut.L[i] } : { pos: ankleOut.L[i], pitchDeg: pitchOut.L[i]! },
+        footR: pitchOut.R[i] === undefined ? { pos: ankleOut.R[i] } : { pos: ankleOut.R[i], pitchDeg: pitchOut.R[i]! },
+      }
+      const t: PoseTargets = { root: rootS[i], effectors: eff, head: headS[i] }
+      if (Math.abs(yawS[i]) > 1e-4) t.pelvis = { yawDeg: yawS[i] / DEG }
+      // 平衡模式：只要有一只脚在接触段（含滚动帧），就声明静态平衡，让求解器把
+      // 质心拉回支撑多边形（动捕是真人动作，物理上本来就平衡；重定向后骨长变了，
+      // 质心可能跑到支撑区外，这是重定向的几何偏差，不是动作本身失衡）。腾空帧
+      // 不声明（双脚离地的帧没有支撑多边形可言）。
+      // 平衡模式：有脚在地上就声明**动态**平衡（判据量 ZMP）—— 步态的质心本来就跑到
+      // 支撑多边形外（实测 walk 静态裕度 −201mm、run −145mm），该落进多边形的是 ZMP。
+      // 质心水平加速度取**重定向后的根位**二阶差分（帧时长来自 BVH；两端取单侧差分）。
+      if (contactFrames.L[i] || contactFrames.R[i]) {
+        // **位移型**动作（根位平均速度 > 0.3 m/s：走 / 跑）才用动态判据（ZMP）；
+        // 原地动作（站立 / 挥手 / 转身）用静态判据 —— 原地动作的抖动经二阶差分
+        // 放大后是噪声，不是物理（实测 wave 按加速度判会进 dynamic，ZMP 裕度读成 −524mm）。
+        if (meanRootSpeed < 0.3) {
+          t.balance = 'static'
+        } else {
+          t.balance = 'dynamic'
+          const a = accel[i]!
+          t.comAccel = { x: a.x, y: 0, z: a.z }
+        }
+      }
+      // 支撑声明（Phase 3）：只有接触核心帧的脚在承重。腾空帧没有支撑（空数组）——
+      // 旧口径一律把双脚都算进支撑多边形，摆动腿也被当成支撑，质心裕度被高估。
+      // 支撑 = 这一帧**重定向后的踝目标贴着地**（离「地面 + 踝高」不超过 2cm）。
+      //
+      // ⚠ 试过按原始 BVH 的 clearance 判（≤ coreClearanceM）：wave（站立挥手）实测
+      //   右脚 299 帧里 245 帧被判离地，可它的踝目标全程钉在 planted 高度（0.100 =
+      //   地面 + 踝高）—— 原始 clearance 与最终踝目标对不上（原始量的是 BVH 骨架，
+      //   重定向后脚已经被钉到地面了）。**判据要量求解器真正拿到的目标**。
+      const sup: Array<'footL' | 'footR'> = []
+      if (supportsFoot('L', i)) sup.push('footL')
+      if (supportsFoot('R', i)) sup.push('footR')
+      t.support = sup
+      targets.push(t)
     }
-    const t: PoseTargets = { root: rootS[i], effectors: eff, head: headS[i] }
-    if (Math.abs(yawS[i]) > 1e-4) t.pelvis = { yawDeg: yawS[i] / DEG }
-    // 平衡模式：只要有一只脚在接触段（含滚动帧），就声明静态平衡，让求解器把
-    // 质心拉回支撑多边形（动捕是真人动作，物理上本来就平衡；重定向后骨长变了，
-    // 质心可能跑到支撑区外，这是重定向的几何偏差，不是动作本身失衡）。腾空帧
-    // 不声明（双脚离地的帧没有支撑多边形可言）。
-    // 平衡模式：有脚在地上就声明**动态**平衡（判据量 ZMP）—— 步态的质心本来就跑到
-    // 支撑多边形外（实测 walk 静态裕度 −201mm、run −145mm），该落进多边形的是 ZMP。
-    // 质心水平加速度取**重定向后的根位**二阶差分（帧时长来自 BVH；两端取单侧差分）。
-    if (contactFrames.L[i] || contactFrames.R[i]) {
-      // **位移型**动作（根位平均速度 > 0.3 m/s：走 / 跑）才用动态判据（ZMP）；
-      // 原地动作（站立 / 挥手 / 转身）用静态判据 —— 原地动作的抖动经二阶差分
-      // 放大后是噪声，不是物理（实测 wave 按加速度判会进 dynamic，ZMP 裕度读成 −524mm）。
-      if (meanRootSpeed < 0.3) {
-        t.balance = 'static'
-      } else {
-        t.balance = 'dynamic'
-        const a = comAccel[i]!
-        t.comAccel = { x: a.x, y: 0, z: a.z }
+    return targets
+  }
+
+  // ── 骨盆轨迹的动态一致性修正（issue 010 Phase 5 余项；**默认关**，`opts.zmp.enabled` 才跑）──
+  //
+  // 以「ZMP 落进支撑多边形」为目标，沿时间轴整体平移根位（不是逐子步挪骨盆，那会把
+  // 钉死的脚拖走）。修正量只有几厘米：线性倒立摆下 ZMP 对质心加速度极敏感
+  // （h/g ≈ 0.09 s²，1 m/s² 的加速度 = 9cm 的 ZMP 位移），所以补上支撑末期的蹬地加速
+  // 与支撑初期的减速，根位只需要挪一点点。脚的钉点不动；髋不被推出可达域（逐帧的
+  // 半平面约束，见下面第 ③ 步）。
+  //
+  // 为什么不默认开：量过。片段层落出帧确实少了（walk 137 → 75），可剩下的落出全是接触
+  // 切换那几帧的加速度尖峰（12Hz），平滑的质心位移消不掉；求解器口径只从 p10 −127mm
+  // 改善到 −45mm，而 walk 的根位单帧步长被顶到 30.4mm（门限 30.7mm），没有余量；轮数加
+  // 到 4 以上 run 反而变差（p10 −316 → −493mm）。详见 issue 010 的「量过又撤回」一节。
+  //
+  // 支撑多边形用**求解器实测多边形的最小包络**（相对踝目标：跟向后 50 / 尖向前 95 /
+  // 半宽 63mm；脚掌翘起超过 10° 的滚动帧 52 / 81 / 63mm），脚尖方向按模型 +z
+  // （钉地脚在求解器里按世界水平摆，朝向就是 +z）。
+  // 支撑 = 脚掌贴地（踝目标离「地面 + 踝高」不超过 2cm），**或趾还在面上**（提踵：踝已
+  // 离地，跖趾球离地不超过 toeContactM，且该帧在接触段内）。
+  //
+  // 为什么要补「趾在面上」：原口径在踝一离地 2cm 就把脚从支撑里拿掉，可那一刻另一只脚
+  // 刚落地、质心还在它脚跟后方 19cm（walk 实测），判据把这一帧算成单支撑，ZMP 必然落在
+  // 脚跟外。真人在这一刻靠后脚的**脚趾**蹬地，支撑多边形一直延伸到后脚前掌。
+  const toeContactM = opts.footprint?.toeContactM ?? 0.04
+  const supportsFoot = (side: 'L' | 'R', i: number): boolean => {
+    if (ankleOut[side][i].y <= ankleFloor + 0.02) return true
+    if (!contactFrames[side][i]) return false
+    return raw[i].toeClearance[side] - localFloor[side][i]! <= toeContactM
+  }
+  const rootPath0 = rootS.slice(1).reduce((acc, p, k) => acc + Math.hypot(p.x - rootS[k].x, p.z - rootS[k].z), 0)
+  const meanRootSpeed0 = rootPath0 / Math.max(1e-6, (n - 1) * parsed.frameTime)
+  let zmpDiag: BvhClipSource['zmp']
+  if ((opts.zmp?.enabled ?? false) && meanRootSpeed0 >= 0.3) {
+    const fpm = opts.footprint
+    const fp = {
+      back: fpm?.backM ?? 0.05,
+      forward: fpm?.forwardM ?? 0.095,
+      half: fpm?.halfWidthM ?? 0.063,
+      pitchedBack: fpm?.pitchedBackM ?? 0.052,
+      pitchedForward: fpm?.pitchedForwardM ?? 0.081,
+      toeLen: fpm?.toeLenM ?? 0.036,
+    }
+    const supportHulls: PlanarPoint[][] = []
+    for (let i = 0; i < n; i++) {
+      const pts: PlanarPoint[] = []
+      for (const side of ['L', 'R'] as const) {
+        if (!supportsFoot(side, i)) continue
+        const a = ankleOut[side][i]
+        if (a.y <= ankleFloor + 0.02) {
+          // 脚掌贴地：整只脚
+          const pitched = !pinned[side][i] && Math.abs(raw[i].tilt[side]) > 10
+          const back = pitched ? fp.pitchedBack : fp.back
+          const forward = pitched ? fp.pitchedForward : fp.forward
+          for (const [ox, oz] of [[-fp.half, -back], [fp.half, -back], [fp.half, forward], [-fp.half, forward]] as const) {
+            pts.push({ x: a.x + ox, z: a.z + oz })
+          }
+        } else {
+          // 提踵（踝已离地、趾还在面上）：只有前掌 —— 跖趾球到趾尖
+          const ball = freeToe[side][i]
+          for (const [ox, oz] of [[-fp.half, -0.005], [fp.half, -0.005], [fp.half, fp.toeLen], [-fp.half, fp.toeLen]] as const) {
+            pts.push({ x: ball.x + ox, z: ball.z + oz })
+          }
+        }
+      }
+      supportHulls.push(planarHull(pts))
+    }
+    const hMean = comTrack.reduce((acc, p) => acc + (p.y - m.groundY), 0) / n
+    const passes = Math.max(1, Math.floor(opts.zmp?.passes ?? 2))
+    /** 根位连同「跟着根位走的一切」平移 d（脚：自由帧全量、过渡帧按 1 − 钉点权重、钉地帧不动）。 */
+    const shiftAll = (dOf: (i: number) => Vec3): void => {
+      for (let i = 0; i < n; i++) {
+        const d = dOf(i)
+        rootS[i] = add(rootS[i], d)
+        headS[i] = add(headS[i], d)
+        for (const side of ['L', 'R'] as const) {
+          wristPos[side][i] = add(wristPos[side][i], d)
+          shoulderTrack[side][i] = add(shoulderTrack[side][i], d)
+          kneePoleTrack[side][i] = add(kneePoleTrack[side][i], d)
+          freeAnkle[side][i] = add(freeAnkle[side][i], d)
+          const po = pinOut[side][i]
+          const w = pinW[side][i]
+          if (po !== null && w < 1) pinOut[side][i] = add(po, scale(d, 1 - w))
+        }
+      }
+      ankleOut = buildAnkleOut()
+    }
+    const reach = 0.97 * (m.thighLen + m.shinLen)
+    const a0 = robustAcceleration(comTrack, parsed.frameTime).accel
+    const m0 = comTrack.map((p, i) => planarMargin({ x: p.x - a0[i]!.x / (9.81 / hMean), z: p.z - a0[i]!.z / (9.81 / hMean) }, supportHulls[i] ?? []))
+      .filter((x) => Number.isFinite(x))
+    const initial = { negative: m0.filter((x) => x < 0).length, min: Math.min(Infinity, ...m0) }
+    for (let pass = 0; pass < passes; pass++) {
+      // ① 根位 → 质心的**响应系数** k（有限差分，1m 的根位平移换来多少质心平移）。
+      //    根位一动，躯干 / 头 / 手臂 / 摆动腿跟着动，支撑腿只动髋那一半：单支撑 k ≈ 0.8、
+      //    双支撑 k ≈ 0.7。修正器解的是**质心**的位移 e，根位要挪的是 e / k。
+      //    （早先按「质心平移 = 根位平移」算，实测修正量爆到 19cm、ZMP 反而更差：k 随
+      //    支撑切换变化，质心位移里混进 k 的导数项。）
+      const EPS = 0.01
+      const base = comOf()
+      shiftAll(() => ({ x: EPS, y: 0, z: 0 }))
+      const cx = comOf()
+      shiftAll(() => ({ x: -EPS, y: 0, z: 0 }))
+      shiftAll(() => ({ x: 0, y: 0, z: EPS }))
+      const cz = comOf()
+      shiftAll(() => ({ x: 0, y: 0, z: -EPS }))
+      const kx = base.map((p, i) => clamp((cx[i]!.x - p.x) / EPS, 0.3, 1))
+      const kz = base.map((p, i) => clamp((cz[i]!.z - p.z) / EPS, 0.3, 1))
+      // ② 质心轨迹的动态一致性修正（解质心位移 e）
+      const res = zmpConsistentCom(comTrack, supportHulls, parsed.frameTime, {
+        heightM: hMean,
+        insetM: opts.zmp?.insetM ?? 0.02,
+        lookahead: opts.zmp?.lookahead ?? 0,
+      })
+      // ③ e / k 换成根位位移，并**不得把髋推出可达域**：每只钉着的脚给一个半平面
+      //    δ·n ≤ 余量（n = 髋 − 钉点的水平单位向量，余量 = 腿长 × 0.97 − 当前距离，已超出
+      //    时取 0），δ 投影到这些半平面的交上。一阶近似（δ ≤ 几厘米、距离 ~78cm ⇒ 二阶
+      //    误差远小于 1mm）。
+      //
+      //    不重跑可达域投影：两只脚同时够不着时投影是来回拉扯的（3 轮不收敛，修正后根位
+      //    单帧跳 43mm），而且它会把修正量抹掉。
+      const rawApplied: PlanarPoint[] = []
+      for (let i = 0; i < n; i++) {
+        const planes: HalfPlane[] = []
+        for (const side of ['L', 'R'] as const) {
+          const pp = pinProj[side][i]
+          if (pp === null || pp.w <= 0) continue
+          const hip = add(rootS[i], rotateY(restHipOffset[side], yawS[i]))
+          const d3 = sub(hip, pp.pin)
+          const dist = Math.hypot(d3.x, d3.y, d3.z)
+          const h = Math.hypot(d3.x, d3.z)
+          if (dist < 1e-9 || h < 1e-9) continue
+          // projectOntoPlanes 的半平面是「n·x ≥ c 为内」：δ·n ≤ 余量 ⇔ (−n)·δ ≥ −余量
+          planes.push({ nx: -d3.x / h, nz: -d3.z / h, c: -Math.max(0, reach - dist) * (dist / h) })
+        }
+        const want = { x: res.delta[i]!.x / kx[i]!, z: res.delta[i]!.z / kz[i]! }
+        const q = projectOntoPlanes(want, planes)
+        rawApplied.push(q)
+      }
+      // ④ 修正量本身要**光滑**：先二项式低通（两遍 [1,4,6,4,1]/16，端外补零），再限帧间
+      //    步长（前后向各夹几轮）。为什么必须限：可达域半平面是逐帧开关的（钉点权重一过零
+      //    平面就出现或消失），截断会在开关帧留下单帧阶跃；实测不限时 walk 根位单帧跳到
+      //    48.8mm（门限 30.7mm）。限速只让修正**滞后**几十毫秒，下一轮会把落下的补回来。
+      const maxStep = opts.zmp?.maxStepM ?? 0.004
+      const applied: PlanarPoint[] = rawApplied.map((d) => ({ ...d }))
+      for (let pass2 = 0; pass2 < 2; pass2++) {
+        const src = applied.map((d) => ({ ...d }))
+        for (let i = 0; i < n; i++) {
+          let x = 0
+          let z = 0
+          for (let k = -2; k <= 2; k++) {
+            const j = i + k
+            const wgt = k === 0 ? 6 : Math.abs(k) === 1 ? 4 : 1
+            if (j < 0 || j >= n) continue
+            x += wgt * src[j]!.x
+            z += wgt * src[j]!.z
+          }
+          applied[i] = { x: x / 16, z: z / 16 }
+        }
+      }
+      for (let pass2 = 0; pass2 < 4; pass2++) {
+        for (let i = 1; i < n; i++) {
+          const dx = applied[i]!.x - applied[i - 1]!.x
+          const dz = applied[i]!.z - applied[i - 1]!.z
+          const len = Math.hypot(dx, dz)
+          if (len > maxStep) {
+            const f = maxStep / len
+            applied[i] = { x: applied[i - 1]!.x + dx * f, z: applied[i - 1]!.z + dz * f }
+          }
+        }
+        for (let i = n - 2; i >= 0; i--) {
+          const dx = applied[i]!.x - applied[i + 1]!.x
+          const dz = applied[i]!.z - applied[i + 1]!.z
+          const len = Math.hypot(dx, dz)
+          if (len > maxStep) {
+            const f = maxStep / len
+            applied[i] = { x: applied[i + 1]!.x + dx * f, z: applied[i + 1]!.z + dz * f }
+          }
+        }
+      }
+      shiftAll((i) => ({ x: applied[i]!.x, y: 0, z: applied[i]!.z }))
+      comTrack = comOf()
+      zmpDiag = {
+        passes: pass + 1,
+        negativeInitial: initial.negative,
+        negativeActual: 0,
+        minMarginInitialM: initial.min,
+        minMarginActualM: 0,
+        maxDeltaM: Math.max(0, ...applied.map((d) => Math.hypot(d.x, d.z))),
+        delta: applied,
       }
     }
-    // 支撑声明（Phase 3）：只有接触核心帧的脚在承重。腾空帧没有支撑（空数组）——
-    // 旧口径一律把双脚都算进支撑多边形，摆动腿也被当成支撑，质心裕度被高估。
-    // 支撑 = 这一帧**重定向后的踝目标贴着地**（离「地面 + 踝高」不超过 2cm）。
-    //
-    // ⚠ 试过按原始 BVH 的 clearance 判（≤ coreClearanceM）：wave（站立挥手）实测
-    //   右脚 299 帧里 245 帧被判离地，可它的踝目标全程钉在 planted 高度（0.100 =
-    //   地面 + 踝高）—— 原始 clearance 与最终踝目标对不上（原始量的是 BVH 骨架，
-    //   重定向后脚已经被钉到地面了）。**判据要量求解器真正拿到的目标**。
-    const plantedY = m.groundY + m.ankleHeight
-    const sup: Array<'footL' | 'footR'> = []
-    if (ankleOut.L[i].y <= plantedY + 0.02) sup.push('footL')
-    if (ankleOut.R[i].y <= plantedY + 0.02) sup.push('footR')
-    t.support = sup
-    targets.push(t)
+    // 修正后按**实际落地的**质心轨迹量一遍（与修正前同一把尺子）
+    const aFin = robustAcceleration(comTrack, parsed.frameTime).accel
+    const w2 = 9.81 / hMean
+    const mFin = comTrack.map((p, i) => planarMargin({ x: p.x - aFin[i]!.x / w2, z: p.z - aFin[i]!.z / w2 }, supportHulls[i] ?? []))
+    const finM = mFin.filter((x) => Number.isFinite(x))
+    if (zmpDiag !== undefined) {
+      zmpDiag.negativeActual = finM.filter((x) => x < 0).length
+      zmpDiag.minMarginActualM = Math.min(Infinity, ...finM)
+    }
   }
+
+  // 质心加速度：取质心轨迹的稳健差分（gait.ts：中值滤波抹掉钉地锚切换处的跳变，再低通、
+  // 再差分、最后按 8 m/s² 封顶）。上一批量的是骨盆根位（低通 + ±6 帧窗口二阶差分），实测
+  // walk 的 ZMP 裕度长尾 p10 −335mm —— 根 ≠ 质心，且根位在钉地锚切换处有跳变。
+  const comAccelTrack = robustAcceleration(comTrack, parsed.frameTime)
+  const targets = assembleTargets(comAccelTrack.accel)
 
   // 关键帧：默认逐帧；抽样时强制保留接触段首尾、核心首尾与总首尾
   const stride = Math.max(1, Math.floor(opts.keyframeStride ?? 1))
@@ -1787,6 +2176,52 @@ export function retargetBvh(parsed: ParsedBvh, opts: RetargetOptions): IntentCli
       contacts,
       com: comTrack,
       comAccelJumpFrames: comAccelTrack.jumpFrames,
+      zmp: zmpDiag,
     },
   }
+}
+
+/** 把质心轨迹的稳健差分写进关键帧的 `comAccel`（只动动态平衡帧；姿势不变）。 */
+function writeComAccel(clip: IntentClip, track: readonly TrackPoint[]): void {
+  if (track.length !== clip.frameCount) {
+    throw new Error(`质心轨迹长度 ${track.length} ≠ 片段帧数 ${clip.frameCount}`)
+  }
+  const acc = robustAcceleration(track.map((p) => ({ ...p })), clip.source.frameTime)
+  const dt = clip.source.frameTime
+  const byFrame = new Map<number, ClipKeyframe>()
+  for (const k of clip.keyframes) byFrame.set(Math.round(k.t / dt), k)
+  for (let i = 0; i < track.length; i++) {
+    const k = byFrame.get(i)
+    if (k === undefined) continue
+    const t = k.targets
+    if (t.balance !== 'dynamic') continue
+    const a = acc.accel[i]!
+    t.comAccel = { x: a.x, y: 0, z: a.z }
+  }
+  clip.source.com = track.map((p) => ({ ...p }))
+  clip.source.comAccelJumpFrames = acc.jumpFrames
+}
+
+/**
+ * 统一质心口径（issue 010 Phase 5 余项）：用**求解器落定后的质心轨迹**换掉片段层的运动学
+ * 质心，重算 `comAccel` 写回关键帧。只改判据量（加速度），不改姿势。
+ *
+ * 为什么：片段层运动学质心与求解器质心水平差 σ 5~11mm（姿势假设与体段质量两套口径各贡献
+ * σ 12~18mm、大部分抵消），两者不是同一个量。`debugZmp()` 拿求解器质心的位置配片段层的
+ * 加速度，读数自相矛盾：walk 落出 161/340（混合口径）vs 217/340（一致口径）。
+ *
+ * 调用方负责量：`solved[i]` 是第 i 帧意图（规范复位）落定后的质心，顺序与帧号一致。
+ */
+export function applySolvedCom(clip: IntentClip, solved: readonly TrackPoint[]): void {
+  if (clip.source.comKinematic === undefined) clip.source.comKinematic = clip.source.com.map((p) => ({ ...p }))
+  writeComAccel(clip, solved)
+  clip.source.comSource = 'solver'
+}
+
+/** 还原成运动学质心口径（体型变了、量过的质心失效时用）。没换过口径就是空操作。 */
+export function clearSolvedCom(clip: IntentClip): void {
+  const kin = clip.source.comKinematic
+  if (kin === undefined) return
+  writeComAccel(clip, kin)
+  clip.source.comSource = 'kinematic'
 }

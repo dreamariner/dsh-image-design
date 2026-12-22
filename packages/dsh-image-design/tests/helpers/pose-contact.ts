@@ -83,6 +83,18 @@ export interface PoseContact {
    */
   chainPen: number
   chainLabel: string
+  /**
+   * 链的**软接触**：上臂 vs 躯干 / 上胸（肋侧 / 腋下）。
+   *
+   * 解剖上这一类是软组织压缩（真人上臂压在肋侧能压进去一两厘米），与「大腿入腹」
+   * 同类；前臂入躯干 / 头、上臂入头 / 腿是骨对骨的硬接触。分开量是为了让门禁知道
+   * 「还差的是哪一类」，不是给软接触开口子（它仍受自己的门限约束）。
+   */
+  chainSoftPen: number
+  chainSoftLabel: string
+  /** 链的**硬接触**：前臂 vs 任何部位、上臂 vs 头 / 腿。 */
+  chainHardPen: number
+  chainHardLabel: string
   /** **手**（腕 + 掌 + 指）的最大穿深与部位说明。 */
   handPen: number
   handLabel: string
@@ -202,7 +214,10 @@ export function poseContactJoints(
   const byPart: Record<string, number> = {}
   let maxPen = 0, label = ''
   let chainPen = 0, chainLabel = ''
+  let chainSoftPen = 0, chainSoftLabel = ''
+  let chainHardPen = 0, chainHardLabel = ''
   let handPen = 0, handLabel = ''
+  const upperSet = new Set([...upperArmBones('Left'), ...upperArmBones('Right')])
   let deepestPos: [number, number, number] | undefined
   // 肩关节位置（两侧）：上臂近端顶点离它 < SHOULDER_ZONE_M 的跳过（见该常量的说明）
   const shoulderAt: Record<'Left' | 'Right', THREE.Vector3> = {
@@ -228,10 +243,20 @@ export function poseContactJoints(
       }
       if (isHand) {
         if (d > handPen) { handPen = d; handLabel = `${part.name}（${bone}）` }
-      } else if (d > chainPen) { chainPen = d; chainLabel = `${part.name}（${bone}）` }
+      } else {
+        if (d > chainPen) { chainPen = d; chainLabel = `${part.name}（${bone}）` }
+        const soft = upperSet.has(bone) && (part.name === '躯干' || part.name === '上胸')
+        if (soft) {
+          if (d > chainSoftPen) { chainSoftPen = d; chainSoftLabel = `${part.name}（${bone}）` }
+        } else if (d > chainHardPen) { chainHardPen = d; chainHardLabel = `${part.name}（${bone}）` }
+      }
     }
   }
-  return { maxPen, label, byPart, deepestPos, chainPen, chainLabel, handPen, handLabel }
+  return {
+    maxPen, label, byPart, deepestPos,
+    chainPen, chainLabel, chainSoftPen, chainSoftLabel, chainHardPen, chainHardLabel,
+    handPen, handLabel,
+  }
 }
 
 /**

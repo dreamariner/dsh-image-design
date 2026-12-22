@@ -15,6 +15,7 @@ import { cloneFixture, loadRigFixture, rebindFixture, type RigFixture } from './
 import { parseMorphAssets, type MorphAssets } from '../src/client/mannequin/morph.ts'
 import { applyPreciseShape, DEFAULT_BREAST, DEFAULT_MACRO, type PreciseBodyParams } from '../src/client/mannequin/shape3.ts'
 import { BONE } from '../src/client/mannequin/body.ts'
+import { mulberry32, randomBodyParams } from './helpers/pose-fuzz.ts'
 
 const ASSET_DIR = join(import.meta.dirname, '..', 'assets')
 
@@ -146,5 +147,37 @@ describe('骨架跟随体型', () => {
       if (d > worst) { worst = d; worstName = name }
     }
     expect(worst * 1000, `偏差最大的骨：${worstName}`).toBeLessThan(1)
+  })
+
+  it('随机体型 12 组（宏观全族 + 胸型）：全部关节组的骨位 = 形变后顶点组均值（最大偏差 < 5mm）', () => {
+    // 验收写的是「**任意体型组合**下关节中心跟随」，上面几条只摆了固定的几种 morph。
+    // 这里用 fuzz 同一套随机体型（种族 / 性别 / 年龄 / 肌肉 / 体重 / 比例 / 胸型全随机）
+    // 各走一遍：形变 → rebind，逐个关节组比「骨位」与「形变后顶点组均值」。
+    let worst = 0
+    let worstName = ''
+    let worstCase = -1
+    let moved = 0
+    const bind = fx.position.array as Float32Array
+    for (let k = 0; k < 12; k++) {
+      const p = randomBodyParams(mulberry32(20261216 + k * 7919))
+      const next = cloneFixture(fx)
+      const result = applyPreciseShape(baseDm, assets, p)
+      const morphedM = new Float32Array(result.position.length)
+      for (let i = 0; i < morphedM.length; i++) morphedM[i] = result.position[i] * 0.1
+      next.position.array.set(morphedM)
+      const out = rebindFixture(next, morphedM)
+      for (const [name, g] of fx.jointGroups) {
+        const got = out.bindWorld.get(name)
+        if (got === undefined) continue
+        const c = groupCenter(morphedM, g.head)
+        const d = got.distanceTo(c)
+        if (d > worst) { worst = d; worstName = name; worstCase = k }
+        moved = Math.max(moved, c.distanceTo(groupCenter(bind, g.head)))
+      }
+    }
+    console.log(`[骨架跟随] 随机体型 12 组：关节中心最大偏差 ${(worst * 1000).toFixed(3)}mm（${worstName}，第 ${worstCase} 组），关节中心最大位移 ${(moved * 1000).toFixed(1)}mm`)
+    expect(worst * 1000, `偏差最大的骨：${worstName}（第 ${worstCase} 组）`).toBeLessThan(5)
+    // 真的动了：随机体型下关节中心确实被 morph 带走（不是恒等）
+    expect(moved * 1000).toBeGreaterThan(5)
   })
 })

@@ -389,6 +389,8 @@ describe('求解器落定与连续动作门禁', () => {
   }
 
   it('walk：逐帧（每 4 帧抽样）能落定，脚滑动 ≤ 2cm/步，穿深有界，抖动有界', () => {
+    // 重型门禁：逐帧求解（3.5s）+ 真网格审计（6.5s）≈ 10s，默认 5s 超时在机器有负载时会假红
+    // （2026-12-13 实测：同一份代码，负载高时 walk 11.5s 直接超时）。
     const walk = clips.find((c) => c.id === 'cmu-walk')!
     const r = solveFrames(walk.clip, 4)
     console.log(`[walk] 落定率 ${(r.settleRate * 100).toFixed(1)}% 脚滑动 ${r.footSlideMm.toFixed(1)}mm 手臂穿深 ${r.maxArmPenMm.toFixed(1)}mm 下肢穿深 ${r.maxLegPenMm.toFixed(1)}mm 质心裕度 ${r.minComMarginMm.toFixed(1)}mm 抖动 ${r.maxDeltaDeg.toFixed(2)}°/帧`)
@@ -406,9 +408,11 @@ describe('求解器落定与连续动作门禁', () => {
     expect(r.maxArmPenMm).toBeLessThanOrEqual(8)
     expect(r.maxLegPenMm).toBeLessThanOrEqual(8)
     expect(r.maxDeltaDeg).toBeLessThan(25)
-  })
+  }, 180_000)
 
   it('run：落定率、脚滑动、穿深、抖动', () => {
+    // 重型门禁：逐帧求解（3.5s）+ 真网格审计（6.5s）≈ 10s，默认 5s 超时在机器有负载时会假红
+    // （2026-12-13 实测：同一份代码，负载高时 walk 11.5s 直接超时）。
     const run = clips.find((c) => c.id === 'cmu-run')!
     const r = solveFrames(run.clip, 3)
     console.log(`[run] 落定率 ${(r.settleRate * 100).toFixed(1)}% 脚滑动 ${r.footSlideMm.toFixed(1)}mm 手臂穿深 ${r.maxArmPenMm.toFixed(1)}mm 下肢穿深 ${r.maxLegPenMm.toFixed(1)}mm 质心裕度 ${r.minComMarginMm.toFixed(1)}mm 抖动 ${r.maxDeltaDeg.toFixed(2)}°/帧`)
@@ -422,9 +426,11 @@ describe('求解器落定与连续动作门禁', () => {
     expect(r.maxArmPenMm).toBeLessThanOrEqual(8)
     expect(r.maxLegPenMm).toBeLessThanOrEqual(8)
     expect(r.maxDeltaDeg).toBeLessThan(25)
-  })
+  }, 180_000)
 
   it('wave：站立动捕的质心落在支撑多边形内（静态平衡）', () => {
+    // 重型门禁：逐帧求解（3.5s）+ 真网格审计（6.5s）≈ 10s，默认 5s 超时在机器有负载时会假红
+    // （2026-12-13 实测：同一份代码，负载高时 walk 11.5s 直接超时）。
     const wave = clips.find((c) => c.id === 'cmu-wave')!
     const r = solveFrames(wave.clip, 8)
     console.log(`[wave] 落定率 ${(r.settleRate * 100).toFixed(1)}% 脚滑动 ${r.footSlideMm.toFixed(1)}mm 手臂穿深 ${r.maxArmPenMm.toFixed(1)}mm 下肢穿深 ${r.maxLegPenMm.toFixed(1)}mm 质心裕度 ${r.minComMarginMm.toFixed(1)}mm 抖动 ${r.maxDeltaDeg.toFixed(2)}°/帧`)
@@ -436,7 +442,7 @@ describe('求解器落定与连续动作门禁', () => {
     // 站立动作的质心必须落在支撑多边形内（静态平衡由片段声明 balance='static' 保证）
     expect(r.minComMarginMm).toBeGreaterThanOrEqual(-1)
     expect(r.maxDeltaDeg).toBeLessThan(25)
-  })
+  }, 180_000)
 })
 
 describe('与既有片段模型同构', () => {

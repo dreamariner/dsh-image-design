@@ -39,6 +39,7 @@ const corrInput: CorrectiveInput = {
     fixture.root.updateMatrixWorld(true)
   },
   snapshotPose: snapshotPoseFor(fixture),
+  meshIndex: fixture.index,
 }
 const angleCtx = { bonePos: (name: string) => fixture.byName.get(name)?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3() }
 

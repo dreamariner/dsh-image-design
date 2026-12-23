@@ -105,6 +105,7 @@ const corrInput: CorrectiveInput = {
     fixture.root.updateMatrixWorld(true)
   },
   snapshotPose: snapshotPoseFor(fixture),
+  meshIndex: fixture.index,
 }
 const corrective = bakeCorrective(corrInput, [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS])
 

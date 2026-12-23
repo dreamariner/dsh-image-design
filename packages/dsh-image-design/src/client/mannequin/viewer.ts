@@ -575,6 +575,7 @@ export function createViewer(
       vertexCount: corrBaseM.length / 3,
       skinIndex: geom.getAttribute('skinIndex') as THREE.BufferAttribute,
       skinWeight: geom.getAttribute('skinWeight') as THREE.BufferAttribute,
+      meshIndex: geom.index?.array,
       boneIndex: (n) => nameToIdx.get(n) ?? -1,
       bindBonePos: (idx) => b.boneRest.get(boneList[idx].name)?.clone() ?? new THREE.Vector3(),
       skinMatrixOf: (idx) => modelLocalMatrix(boneList[idx], m, new THREE.Matrix4())

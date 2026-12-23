@@ -152,6 +152,7 @@ const corrInput: CorrectiveInput = {
     fx.root.updateMatrixWorld(true)
   },
   snapshotPose: snapshotPoseFor(fx),
+  meshIndex: fx.index,
 }
 const corrective = bakeCorrective(corrInput, [...KNEE_CORRECTIVE_SPECS, ...ELBOW_CORRECTIVE_SPECS])
 const angleCtx = {

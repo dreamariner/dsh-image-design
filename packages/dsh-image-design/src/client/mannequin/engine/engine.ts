@@ -417,6 +417,14 @@ const ROW_DRIVE = 3
 
 /** 接触检测余量（米）：间隙小于它就是接触候选（速度级靠它做预测接触）。 */
 const CONTACT_MARGIN = 0.004
+/**
+ * 位置级主动闸门的激活余量（米）：间隙小于它的接触才进位置级系统，正间隙超过 1mm 的接触只留
+ * 在候选池里。此前把 4mm 带宽内全部候选都当等式闸门送进求解，正间隙行几乎必然解出受拉再被
+ * dropPulled 整批撤掉，每子步白跑 1 到 2 次稠密 Cholesky；实测站立拖动单帧约 220 次 assemble，
+ * 其中约 126 次是这种闸门空转。1mm 仍覆盖限位 / 锚点单子步能把体段推进的 0.3 到 0.6mm，
+ * 收尾 detectContacts 再兜住残余穿透；PERF_STRICT 交互拖动从 16.6 到 17.8ms 降到 13.8 到 15.3ms。
+ */
+const GATE_MARGIN = 0.001
 /** 单轮每个接触的最大推出量（米）。 */
 const MAX_PUSH = 0.004
 /** 接触斑的最小半径（米）：单个采样点也有这么大一块接触面，偏航摩擦的力臂不至于为零。 */
@@ -2062,7 +2070,7 @@ class ConstraintSystem {
         this.relVelocity(c, _v6)
         rn.rate = -Math.max(0, -_v6.dot(c.n) - Math.max(c.gap, 0) / h)
       }
-      c.active = velocity ? rn.rate < 0 : true
+      c.active = velocity ? rn.rate < 0 : c.gap < GATE_MARGIN
       rn.index = -1
     }
     void base

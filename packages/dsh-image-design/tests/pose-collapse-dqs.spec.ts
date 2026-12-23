@@ -59,6 +59,7 @@ const corrInputBase: CorrectiveInput = {
     fixture.root.updateMatrixWorld(true)
   },
   snapshotPose: snapshotPoseFor(fixture),
+  meshIndex: fixture.index,
 }
 const correctiveLbs = bakeCorrective(corrInputBase, SPECS)
 const correctiveDqs = bakeCorrective({ ...corrInputBase, skinMode: 'dqs' }, SPECS)
@@ -150,6 +151,66 @@ describe('关节不塌陷（DQS 版）', () => {
       }
     }
   }, 120_000)
+
+  describe('尖刺与撕裂门禁（issue 013）', () => {
+    const areaOf = (P: Float32Array, a: number, b: number, c: number): number => {
+      const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2]
+      const bx = P[b * 3], by = P[b * 3 + 1], bz = P[b * 3 + 2]
+      const cx = P[c * 3], cy = P[c * 3 + 1], cz = P[c * 3 + 2]
+      const ux = bx - ax, uy = by - ay, uz = bz - az
+      const vx = cx - ax, vy = cy - ay, vz = cz - az
+      return 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    }
+    const meshStats = (P: Float32Array): { maxArea: number; maxEdge: number } => {
+      let maxArea = 0
+      let maxEdge = 0
+      const idx = fixture.index
+      for (let t = 0; t < idx.length; t += 3) {
+        const a = idx[t]!, b = idx[t + 1]!, c = idx[t + 2]!
+        if (a >= fixture.bodyVertexCount || b >= fixture.bodyVertexCount || c >= fixture.bodyVertexCount) continue
+        const ab = areaOf(bindPos, a, b, c)
+        if (ab > 1e-10) maxArea = Math.max(maxArea, areaOf(P, a, b, c) / ab)
+        for (const [u, v] of [[a, b], [b, c], [c, a]] as const) {
+          const bl = Math.hypot(
+            bindPos[u * 3] - bindPos[v * 3], bindPos[u * 3 + 1] - bindPos[v * 3 + 1], bindPos[u * 3 + 2] - bindPos[v * 3 + 2],
+          )
+          if (bl < 1e-7) continue
+          const pl = Math.hypot(P[u * 3] - P[v * 3], P[u * 3 + 1] - P[v * 3 + 1], P[u * 3 + 2] - P[v * 3 + 2])
+          maxEdge = Math.max(maxEdge, pl / bl)
+        }
+      }
+      return { maxArea, maxEdge }
+    }
+    it('预设与深屈曲手动姿势：矫正位移有界，不把相邻三角形撕成尖刺', () => {
+      const deep = JSON.parse(JSON.stringify(poseJoints('stand'))) as JointRotations
+      deep.hipL = { x: -0.773, y: 0.084, z: -0.186 }
+      deep.kneeL = { x: 2.103, y: 0.080, z: -0.140 }
+      deep.ankleL = { x: -0.342, y: -0.068, z: 0.124 }
+      deep.hipR = { x: -1.066, y: 0.218, z: -0.022 }
+      deep.kneeR = { x: 1.782, y: -0.090, z: 0.114 }
+      deep.ankleR = { x: -0.344, y: 0.018, z: 0.100 }
+      deep.elbowL = { x: -0.712, y: 0.529, z: -1.239 }
+      deep.elbowR = { x: 0.270, y: -0.277, z: 0.082 }
+      const cases: [string, JointRotations][] = [
+        ...POSES.map((pose) => [pose.id, poseJoints(pose.id)] as [string, JointRotations]),
+        ['deep-manual', deep],
+      ]
+      for (const [id, joints] of cases) {
+        const corr = corrOf(correctiveDqs, joints)
+        let maxOff = 0
+        for (const v of corr.values()) maxOff = Math.max(maxOff, v.length())
+        expect(maxOff, `${id} 矫正位移上限`).toBeLessThanOrEqual(0.012)
+        const raw = skinDqs(joints)
+        const cor = skinDqs(joints, corr)
+        const sr = meshStats(raw)
+        const sc = meshStats(cor)
+        expect(sc.maxArea, `${id} 矫正后最大面积比 ${sc.maxArea.toFixed(2)}（裸 ${sr.maxArea.toFixed(2)}）`)
+          .toBeLessThanOrEqual(sr.maxArea * 1.15 + 0.05)
+        expect(sc.maxEdge, `${id} 矫正后最大边比 ${sc.maxEdge.toFixed(2)}（裸 ${sr.maxEdge.toFixed(2)}）`)
+          .toBeLessThanOrEqual(sr.maxEdge * 1.25 + 0.1)
+      }
+    })
+  })
 
   for (const j of JOINTS) {
     describe(`${j.id}环带（门禁 ≥ ${j.gate}）`, () => {

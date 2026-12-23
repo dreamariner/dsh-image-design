@@ -62,6 +62,7 @@ function fixtureInput(position: Float32Array): CorrectiveInput {
       fixture.root.updateMatrixWorld(true)
     },
     snapshotPose: snapshotPoseFor(fixture),
+    meshIndex: fixture.index,
   }
 }
 
@@ -92,6 +93,7 @@ function viewerInput(position: Float32Array): CorrectiveInput {
       applyRigPose(binding, joints)
       model.updateMatrixWorld(true)
     },
+    meshIndex: fixture.index,
   }
 }
 

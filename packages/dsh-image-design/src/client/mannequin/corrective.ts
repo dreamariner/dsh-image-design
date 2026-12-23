@@ -1,14 +1,19 @@
-// 解剖矫正层（issue 009 Phase 2）：LBS 大屈曲的「糖果纸」体积塌缩修正。
+// 解剖矫正层（issue 009 Phase 2，issue 013 / 014 重构）：关节折痕的渲染体积修补。
 //
 // 现象与根因见 tests/pose-collapse.spec.ts 的头注：关节处顶点被两骨权重平均
-// 拉向骨轴交点 → 关节「压扁」（修权重后跪坐膝仍有 ~0.90，是 LBS 的固有极限）。
+// 拉向骨轴交点，关节「压扁」（修权重后跪坐膝仍有 ~0.90，是 LBS 的固有极限）。
 //
-// 修法（corrective morph 的测试内烘焙变体，不外置资产）：
-//   · 对关节 j 的屈曲角 bin θ：摆出纯屈曲姿势，LBS 蒙皮一次；
-//   · 「理想体积」= 每顶点按**主导骨单骨刚体**蒙皮（不混合 → 不塌）；
-//   · Δpose = 理想 − LBS（模型空间位移），迭代 3 轮（把残余也收进来）；
-//   · Δbind = 主导骨蒙皮矩阵 3×3 逆 × Δpose（拉回绑定空间：位移必须写在
-//     蒙皮**前**的位置上，蒙皮后才能落回理想位置）；
+// 当前流程（烘焙期，不外置资产）：
+//   · 对关节 j 的屈曲角 bin θ：摆出纯屈曲姿势，按当前 skinMode（DQS / LBS）蒙皮；
+//   · 半径基线 r0 = bind 顶点到归属骨段轴线的垂直距离；姿势半径 r1 = 蒙皮点到
+//     摆好姿势的同一条骨段轴线的垂直距离；
+//   · 径向单位方向固定取 bind 几何，DQS 用顶点自己的混合旋转 q_blend 转到姿势
+//     （逆映射 q_blend⁻¹ 与之抵消，bind 空间直接写 uBind * step），LBS 用归属骨
+//     刚体旋转再以 B⁻¹ 写回。旧实现用蒙皮后残差 perp / r1 的方向，r1 → 0 时
+//     方向噪声会让相邻顶点反向甩出 4 到 7cm；
+//   · 偏差 diff = r0 - r1 按上限夹住（1D 关节 JOINT_MAX_TOTAL，球窝 BALL_MAX_*）；
+//   · 提供 meshIndex 时对位移场做 3 轮邻域拉普拉斯平滑，消除跨关节折痕的相邻
+//     顶点位移跳变（issue 014）；
 //   · 只留关节邻域且 |Δ| > 1.5mm 的顶点（稀疏，几千顶点级）。
 //
 // 屈曲角的口径（2026-11-23 重构，肘扩展 + 运行时复开的前提）：
@@ -45,6 +50,19 @@ const NEIGHBOR_RADIUS = 0.14
 const BAKE_ITERS = 3
 /** 稀疏化阈值（米）：1.5mm 以下的位移不值得存。 */
 const MIN_DELTA = 0.0015
+/** 位移场邻域平滑（issue 014）：拉普拉斯迭代次数与混合权重。 */
+const SMOOTH_ITERS = 3
+const SMOOTH_LAMBDA = 0.5
+/**
+ * 一维关节（膝 / 肘）单顶点矫正上限（米）。
+ *
+ * 矫正层只是渲染侧的折痕修补，不是几何重建：实测裸 DQS 的环带半径已经在 0.97 到 1.0
+ * 之间，需要补的只是关节折痕附近的少量径向亏空；旧实现把 r1 压到接近 0 的顶点按
+ * (r0 - r1) / r1 放大并做病态逆映射，单顶点可达 56 到 71mm，相邻顶点方向相反，
+ * 手动摆姿势时把膝 / 肘网格撕成 7 到 13 倍面积的尖刺。8mm 约等于皮肤与皮下组织
+ * 可承受的局部位移量级，既够把环带拉回门禁，也不会形成肉眼可见的突起。
+ */
+const JOINT_MAX_TOTAL = 0.008
 /** bin 姿势扫描：欧拉轴上的步进（弧度）与二分轮数。 */
 const SCAN_STEP = 0.1
 const SCAN_MAX = 2.8
@@ -86,6 +104,9 @@ export interface CorrectiveInput {
   skinMatrixOf(boneIdx: number): THREE.Matrix4
   /** 摆到指定姿势（含根位复位；调用后宿主自行 updateMatrixWorld）。 */
   poseTo(joints: JointRotations): void
+  /** 网格三角形索引（可选）：提供时对矫正位移场做邻域平滑，避免同一三角内
+   *  相邻顶点位移方向相反把网格拉裂。 */
+  meshIndex?: ArrayLike<number>
   /**
    * 惰性烘焙（球窝关节的 2D 格子）前后要摆回原姿势：返回一个「恢复」函数。
    *
@@ -170,6 +191,50 @@ function dualQuatOfBone(input: CorrectiveInput, bone: number): DualQuat {
   return dq
 }
 
+/** DQS 蒙皮一个顶点时混合后的实部旋转（与 `dqs.ts` 的 `skinDualQuat` 同口径：符号对齐 + 归一化）。 */
+function blendedDqsQuat(input: CorrectiveInput, i: number): THREE.Quaternion | null {
+  let qx = 0, qy = 0, qz = 0, qw = 0
+  let first = true
+  let refX = 0, refY = 0, refZ = 0, refW = 1
+  for (let k = 0; k < 4; k++) {
+    const w = input.skinWeight.getComponent(i, k)
+    if (w === 0) continue
+    const dq = dualQuatOfBone(input, input.skinIndex.getComponent(i, k))
+    if (first) { refX = dq.r.x; refY = dq.r.y; refZ = dq.r.z; refW = dq.r.w; first = false }
+    const sign = (refX * dq.r.x + refY * dq.r.y + refZ * dq.r.z + refW * dq.r.w) < 0 ? -1 : 1
+    qx += sign * w * dq.r.x; qy += sign * w * dq.r.y; qz += sign * w * dq.r.z; qw += sign * w * dq.r.w
+  }
+  const len = Math.hypot(qx, qy, qz, qw)
+  if (first || len < 1e-12) return null
+  return new THREE.Quaternion(qx / len, qy / len, qz / len, qw / len)
+}
+
+/**
+ * 姿势空间位移 → bind 空间位移（必须与实际蒙皮公式同口径）。
+ *
+ * LBS 对 bind 位移的线性映射是 B = ΣwᵢRᵢ；DQS 对 bind 位移是刚体映射，线性部分是
+ * 混合后实部 q_blend 的旋转矩阵（正交）。两种口径不能混用：DQS 模式下若拿 LBS 的
+ * ΣwR 求逆，高屈曲时该矩阵在折叠方向上的奇异值趋近 0，B⁻¹ 会把 1cm 量级的径向修正
+ * 放大成 7cm 左右的 bind 位移，DQS 再把它当刚体位移直接打出去，形成膝关节撕裂 /
+ * 鼓包（issue 010 实机回访）。
+ */
+function bindDeltaForPoseDelta(
+  input: CorrectiveInput,
+  i: number,
+  delta: THREE.Vector3,
+  lbsMinDet = 0,
+): THREE.Vector3 | null {
+  if (input.skinMode === 'dqs') {
+    const q = blendedDqsQuat(input, i)
+    if (q === null) return null
+    return delta.clone().applyQuaternion(q.invert())
+  }
+  const B = blendedMap(input, i)
+  const det = B.determinant()
+  if (Math.abs(det) < lbsMinDet || Math.abs(det) < 1e-9) return null
+  return delta.clone().applyMatrix3(B.invert())
+}
+
 /** DQS 蒙皮一个顶点（与 `dqs.ts` 的 `skinDualQuat` 同口径：符号对齐 + 归一化）。 */
 function skinVertexDqs(input: CorrectiveInput, i: number, bind: THREE.Vector3, out: THREE.Vector3): void {
   let qx = 0, qy = 0, qz = 0, qw = 0
@@ -224,6 +289,52 @@ function flexAt(input: CorrectiveInput, spec: CorrectiveJointSpec, a: number): n
   joints[spec.joint][spec.flexAxis] = a
   poseWith(input, joints)
   return flexDegOf(input, spec)
+}
+
+/** 从网格三角形索引构建顶点邻接表（只保留 verts 集合内的边）。 */
+function buildAdjacency(input: CorrectiveInput, verts: readonly number[]): Map<number, number[]> | null {
+  if (input.meshIndex === undefined) return null
+  const set = new Set(verts)
+  const neigh = new Map<number, number[]>()
+  for (const i of verts) neigh.set(i, [])
+  const idx = input.meshIndex
+  for (let t = 0; t + 2 < idx.length; t += 3) {
+    const a = idx[t], b = idx[t + 1], c = idx[t + 2]
+    if (!set.has(a) || !set.has(b) || !set.has(c)) continue
+    neigh.get(a)!.push(b, c)
+    neigh.get(b)!.push(a, c)
+    neigh.get(c)!.push(a, b)
+  }
+  return neigh
+}
+
+/** 对矫正位移场做邻域拉普拉斯平滑：消除跨关节折痕的相邻顶点位移跳变。 */
+function smoothOffsets(
+  acc: Map<number, THREE.Vector3>,
+  verts: readonly number[],
+  neigh: Map<number, number[]> | null,
+): void {
+  if (neigh === null) return
+  for (let it = 0; it < SMOOTH_ITERS; it++) {
+    const next = new Map<number, THREE.Vector3>()
+    for (const i of verts) {
+      const ns = neigh.get(i)!
+      if (ns.length === 0) continue
+      const avg = new THREE.Vector3()
+      for (const j of ns) {
+        const d = acc.get(j)
+        if (d !== undefined) avg.add(d)
+      }
+      avg.multiplyScalar(1 / ns.length)
+      const cur = acc.get(i)
+      if (cur === undefined && avg.lengthSq() < 1e-12) continue
+      const out = cur === undefined ? new THREE.Vector3() : cur.clone().multiplyScalar(1 - SMOOTH_LAMBDA)
+      out.addScaledVector(avg, SMOOTH_LAMBDA)
+      next.set(i, out)
+    }
+    acc.clear()
+    for (const [i, d] of next) acc.set(i, d)
+  }
 }
 
 /**
@@ -346,15 +457,16 @@ function bakeBin(
       input.position[i * 3], input.position[i * 3 + 1], input.position[i * 3 + 2],
     ))
   }
-  // 各顶点的 bind 半径基线 r0：到**几何归属骨段轴线**（大腿侧 = 父骨原点→关节
-  // 中心；小腿侧 = 关节中心→child 骨原点）的垂直距离。「塌缩」= 蒙皮后这个半径
-  // 缩水（糖果纸），矫正 = 恢复半径。
-  // ⚠ 理想目标的历史教训（2026-11-23）：「主导骨/几何归属骨单骨刚体位」不适定
-  //   —— 权重泄漏 48% 的大腿皮顶点被拉到折弯那侧刚体位要移 150mm，邻居几乎不动
-  //   （解本身逐位精确，目标跨邻居不连续）→ 网格撕裂成大薄面。半径保持的目标
-  //   跨邻居连续、量级有界（≤塌缩量），且与环带门禁度量同源 ✓。
+  // 每个顶点的 bind 径向单位向量 uB 与半径基线 r0：相对**几何归属骨段轴线**
+  // （大腿侧 = 父骨原点→关节中心；小腿侧 = 关节中心→child 骨原点）。
+  // 关键：径向方向取 bind 几何并随归属骨刚体旋转到姿势，不取蒙皮后点到轴线的
+  // 残差方向。DQS 在关节折痕处能把 r1 压到接近 0，旧实现用 (r0 - r1) / r1 放大
+  // 残差方向，r1 的噪声会让相邻顶点沿相反方向被甩出 4 到 7cm（膝 / 肘尖刺）。
+  // 方向由 bind 几何决定，偏差按上限夹住，再用与渲染同口径的逆映射写回 bind。
   const childBind = input.bindBonePos(input.boneIndex(spec.flexChain[2]))
   const r0 = new Map<number, number>()
+  const uBind = new Map<number, THREE.Vector3>()
+  const sideBoneIdx = new Map<number, number>()
   {
     const aP = parentBind, bP = centerBind
     const aC = centerBind, bC = childBind
@@ -366,7 +478,10 @@ function bakeBin(
       const p = bindPos.get(i)!
       const t = p.clone().sub(a).dot(ab)
       const perp = p.clone().sub(a).addScaledVector(ab, -t)
-      r0.set(i, perp.length())
+      const r = perp.length()
+      r0.set(i, r)
+      uBind.set(i, r > 1e-6 ? perp.multiplyScalar(1 / r) : new THREE.Vector3(0, 1, 0))
+      sideBoneIdx.set(i, input.boneIndex(isParent ? spec.bones[0] : spec.bones[1]))
     }
   }
   for (let iter = 0; iter < BAKE_ITERS; iter++) {
@@ -378,52 +493,55 @@ function bakeBin(
       if (d !== undefined) v.add(d)
     }
     for (const i of verts) {
+      const r0i = r0.get(i)!
+      if (r0i < 1e-4) continue
       const v = bindPos.get(i)!
-      // LBS 结果（蒙皮位置）
+      // 当前蒙皮公式（DQS 或 LBS）下的姿势点
       skinVertex(input, i, v, tmpV2)
-      const lbs = tmpV2.clone()
-      // 半径恢复目标（模型空间）：把该顶点到**摆好姿势的归属骨段轴线**的垂直
-      // 距离恢复到 r0
+      const skinned = tmpV2.clone()
+      // 到摆好姿势的归属骨段轴线的垂直距离 r1；与 r0 的差就是需要回正的径向量
       const isParent = sideOf.get(i) === parentIdx
       const a = posedBonePos(input, isParent ? spec.bones[0] : spec.flexChain[1])
       const b = posedBonePos(input, isParent ? spec.flexChain[1] : spec.flexChain[2])
       const ab = tmpV.copy(b).sub(a).normalize()
-      const t = lbs.clone().sub(a).dot(ab)
-      const perp = lbs.clone().sub(a).addScaledVector(ab, -t)
+      const t = skinned.clone().sub(a).dot(ab)
+      const perp = skinned.clone().sub(a).addScaledVector(ab, -t)
       const r1 = perp.length()
-      if (r1 < 1e-6) continue // 蒙皮后在轴上，无径向意义
-      const delta = perp.multiplyScalar((r0.get(i)! - r1) / r1)
-      // 拉回 bind 空间：**混合蒙皮映射** B = Σ wᵢ·Rᵢ（bind 位移 d 经蒙皮后的
-      // 实际线性作用），d = B⁻¹·delta 一步精确解。
-      // ⚠ 2026-11-23 两处修正：① 旧实现用主导骨 R_dom⁻¹ 近似 —— 只在单骨顶点
-      //   成立，强混合顶点每轮过冲；② Matrix3() 构造初始为**单位阵**，累加前
-      //   必须清零（B = I + ΣwR 是错的映射，det 实测 2.03，凸组合必 ≤ 1），
-      //   曾发散出 100~700mm 的毒顶点。环带门禁量的是收敛好的顶点所以一直绿，
-      //   毒顶点在运行时按姿势施放 = 2026-11-22 坐姿尖刺事故的真正根因
-      //   （corrective-runtime-parity.spec.ts 已排除帧代数）。
-      const B = new THREE.Matrix3()
-      B.elements[0] = 0; B.elements[1] = 0; B.elements[2] = 0
-      B.elements[3] = 0; B.elements[4] = 0; B.elements[5] = 0
-      B.elements[6] = 0; B.elements[7] = 0; B.elements[8] = 0
-      const Bi = new THREE.Matrix3()
-      for (let k = 0; k < 4; k++) {
-        const w = input.skinWeight.getComponent(i, k)
-        if (w === 0) continue
-        const b = input.skinIndex.getComponent(i, k)
-        Bi.setFromMatrix4(input.skinMatrixOf(b))
-        B.elements[0] += w * Bi.elements[0]; B.elements[1] += w * Bi.elements[1]
-        B.elements[2] += w * Bi.elements[2]
-        B.elements[3] += w * Bi.elements[3]; B.elements[4] += w * Bi.elements[4]
-        B.elements[5] += w * Bi.elements[5]
-        B.elements[6] += w * Bi.elements[6]; B.elements[7] += w * Bi.elements[7]
-        B.elements[8] += w * Bi.elements[8]
+      const diff = r0i - r1
+      if (Math.abs(diff) <= 1e-4) continue
+      const step = THREE.MathUtils.clamp(diff, -JOINT_MAX_TOTAL, JOINT_MAX_TOTAL)
+      let dBind: THREE.Vector3
+      if (input.skinMode === 'dqs') {
+        // DQS 对 bind 偏移是刚体旋转 q_blend，且矫正方向与逆映射都用同一个
+        // q_blend ⇒ 往返抵消，bind 空间就是沿 uBind 的纯径向位移。不能再按
+        // 归属骨刚体转方向：邻接顶点跨关节折痕会被硬切到父 / 子骨，143° 膝屈
+        // 时相邻顶点位移方向差可达 12mm，残余三角形被拉成 6 倍面积（issue 014）。
+        const q = blendedDqsQuat(input, i)
+        if (q === null) continue
+        dBind = uBind.get(i)!.clone().multiplyScalar(step)
+      } else {
+        // 姿势空间的径向单位方向：bind 径向随归属骨刚体旋转（不依赖 r1 残差方向）
+        const Mside = input.skinMatrixOf(sideBoneIdx.get(i)!)
+        const uPose = uBind.get(i)!.clone().transformDirection(Mside)
+        const delta = uPose.multiplyScalar(step)
+        // 拉回 bind 空间：与实际蒙皮同口径（DQS = q_blend⁻¹；LBS = B⁻¹），并按同一上限约束
+        const mapped = bindDeltaForPoseDelta(input, i, delta)
+        if (mapped === null) continue
+        dBind = mapped
+        if (dBind.length() > JOINT_MAX_TOTAL) dBind.setLength(JOINT_MAX_TOTAL)
       }
-      const dBind = delta.applyMatrix3(B.clone().invert())
       const prev = acc.get(i)
       if (prev === undefined) acc.set(i, dBind)
-      else prev.add(dBind)
+      else {
+        prev.add(dBind)
+        if (prev.length() > JOINT_MAX_TOTAL) prev.setLength(JOINT_MAX_TOTAL)
+      }
     }
   }
+  // 邻域平滑（issue 014）：跨关节折痕的相邻顶点可能一个补「塌陷」一个拉「鼓包」，
+  // 直接写入会在 1 到 2cm 的三角形上造出 8 到 12mm 的位移跳变，把本来只是压扁的
+  // 网格拉成 5 到 6 倍面积；平滑后再乘渐隐窗。
+  smoothOffsets(acc, verts, buildAdjacency(input, verts))
   // 稀疏化输出：乘距离渐隐窗（半程内全量，到邻域边界平滑归零）—— 硬边界会让
   // 界内顶点与界外 0 位移邻居撕开网格（2026-11-23 跪坐实渲染踩过）。半径保持目标
   // 下修正量有界且跨邻居连续，全量半径推到 0.75R。
@@ -630,9 +748,10 @@ const BALL_ELEV_BINS = [15, 45, 75, 105, 135, 165]
 const BALL_AZ_BINS = [-180, -135, -90, -45, 0, 45, 90, 135]
 /** 只管肢体侧：沿肢体轴至少 1.5cm（关节缝本身是过渡带）。 */
 const BALL_MIN_T = 0.015
-/** 单轮修正量上限（米）与一个格子层里的总位移上限（米）。 */
-const BALL_MAX_STEP = 0.03
-const BALL_MAX_TOTAL = 0.045
+/** 球窝关节单轮修正量上限（米）与一个格子层里的总位移上限（米）：与一维场同量级，
+ *  只修补环带塌缩，不允许把肩 / 髋皮肤推成尖刺。 */
+const BALL_MAX_STEP = 0.006
+const BALL_MAX_TOTAL = 0.010
 
 /** 读球窝关节的两个键（度）。`pos` 给骨名 → 摆好的骨位。 */
 function ballKeysOf(
@@ -672,8 +791,11 @@ function blendedMap(input: CorrectiveInput, i: number): THREE.Matrix3 {
 
 interface BallPrep {
   verts: number[]
+  adjacency: Map<number, number[]> | null
   /** 各顶点到远端骨段轴的 bind 半径。 */
   r0: Map<number, number>
+  /** bind 径向单位向量（随肢体骨刚体旋转，不随蒙皮后残差方向翻转）。 */
+  uBind: Map<number, THREE.Vector3>
 }
 
 function ballPrep(input: CorrectiveInput, spec: CorrectiveBallSpec): BallPrep {
@@ -683,6 +805,7 @@ function ballPrep(input: CorrectiveInput, spec: CorrectiveBallSpec): BallPrep {
   const skinIdx = spec.skinBones.map((n) => input.boneIndex(n))
   const verts: number[] = []
   const r0 = new Map<number, number>()
+  const uBind = new Map<number, THREE.Vector3>()
   const rel = new THREE.Vector3()
   for (let i = 0; i < input.vertexCount; i++) {
     let inSet = false
@@ -695,10 +818,14 @@ function ballPrep(input: CorrectiveInput, spec: CorrectiveBallSpec): BallPrep {
     if (rel.length() > NEIGHBOR_RADIUS) continue
     const t = rel.dot(axis)
     if (t < BALL_MIN_T) continue
+    const perp = rel.addScaledVector(axis, -t)
+    const r = perp.length()
+    if (r < 1e-4) continue
     verts.push(i)
-    r0.set(i, rel.clone().addScaledVector(axis, -t).length())
+    r0.set(i, r)
+    uBind.set(i, perp.clone().multiplyScalar(1 / r))
   }
-  return { verts, r0 }
+  return { verts, adjacency: buildAdjacency(input, verts), r0, uBind }
 }
 
 /** 求「仰角 = elev、方位角 = az」的欧拉姿势：粗搜 + 有限差分牛顿。到不了返回 null。 */
@@ -773,6 +900,7 @@ function bakeBallCell(
   joints[spec.joint][spec.axes[1]] = sol.b
   poseWith(input, joints)
   const acc = new Map<number, THREE.Vector3>()
+  const centerBoneIdx = input.boneIndex(spec.centerBone)
   for (let iter = 0; iter < BAKE_ITERS; iter++) {
     const a = posedBonePos(input, spec.centerBone)
     const b = posedBonePos(input, spec.distalBone)
@@ -782,27 +910,30 @@ function bakeBallCell(
       const d = acc.get(i)
       if (d !== undefined) bind.add(d)
       skinVertex(input, i, bind, tmpV2)
-      const lbs = tmpV2.clone()
-      const t = lbs.clone().sub(a).dot(ab)
-      const perp = lbs.clone().sub(a).addScaledVector(ab, -t)
+      const skinned = tmpV2.clone()
+      const t = skinned.clone().sub(a).dot(ab)
+      const perp = skinned.clone().sub(a).addScaledVector(ab, -t)
       const r1 = perp.length()
       const r0 = prep.r0.get(i)!
-      // ⚠ 三道闸（2026-12-09 实测必需；1D 场用不着，球窝关节用得着）：
-      //   ① 蒙皮后落到轴附近的顶点（r1 < 0.35·r0）没有「径向」可言 —— 实测这里会算出
-      //      491mm 的位移（r1 → 0 时 (r0 − r1)/r1 发散）；
-      //   ② 单轮修正量封顶 30mm（球窝的大 swing 会让某些顶点一步要挪几厘米）；
-      //   ③ 混合蒙皮映射 B = Σ w·Rᵢ 病态（|det| < 0.25）时 B⁻¹ 会放大几十倍，跳过该顶点。
-      if (r1 < 0.35 * r0) continue
-      const delta = perp.multiplyScalar((r0 - r1) / r1)
-      if (delta.length() > BALL_MAX_STEP) delta.setLength(BALL_MAX_STEP)
-      const B = blendedMap(input, i)
-      if (Math.abs(B.determinant()) < 0.25) continue
-      const dBind = delta.applyMatrix3(B.invert())
+      // 径向方向由 bind 几何经肢体骨刚体旋转得到（旧实现用 (r0-r1)/r1 放大残差
+      // 方向，r1→0 时方向翻转 → 尖刺）；塌缩与鼓包都按同一稳定方向回正，并按上限夹住。
+      const diff = r0 - r1
+      if (Math.abs(diff) <= 1e-4) continue
+      const Mside = input.skinMatrixOf(centerBoneIdx)
+      const uPose = prep.uBind.get(i)!.clone().transformDirection(Mside)
+      const delta = uPose.multiplyScalar(THREE.MathUtils.clamp(diff, -BALL_MAX_STEP, BALL_MAX_STEP))
+      const dBind = bindDeltaForPoseDelta(input, i, delta, 0.25)
+      if (dBind === null) continue
+      if (dBind.length() > BALL_MAX_TOTAL) dBind.setLength(BALL_MAX_TOTAL)
       const prev = acc.get(i)
       if (prev === undefined) acc.set(i, dBind)
-      else prev.add(dBind)
+      else {
+        prev.add(dBind)
+        if (prev.length() > BALL_MAX_TOTAL) prev.setLength(BALL_MAX_TOTAL)
+      }
     }
   }
+  smoothOffsets(acc, prep.verts, prep.adjacency)
   const R_INNER = NEIGHBOR_RADIUS * 0.75
   const center = input.bindBonePos(input.boneIndex(spec.centerBone))
   const indices: number[] = []

@@ -166,6 +166,7 @@ const correctiveInput = {
   vertexCount: pos.length / 3,
   skinIndex: new THREE.BufferAttribute(joints.slice(), 4),
   skinWeight: new THREE.BufferAttribute(weights.slice(), 4),
+  meshIndex: indices,
   boneIndex: (name) => boneList.findIndex((b) => b.name === name),
   bindBonePos: (idx) => new THREE.Vector3(...bindWorld.get(boneList[idx].name)),
   skinMatrixOf: (idx) => {

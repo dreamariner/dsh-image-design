@@ -8,8 +8,10 @@
 
 ## 文档机制
 
+- 人类入口：[README.md](README.md)（安装、快速开始与功能用法）
+- 系统现状：[docs/wiki/index.md](docs/wiki/index.md)（当前状态手册）
+- 版本变更：[CHANGELOG.md](CHANGELOG.md)（用户可感知的版本流水）
 - 需求与迭代跟踪：[docs/issues/AGENTS.md](docs/issues/AGENTS.md)（唯一索引 / 状态真相源，新 issue 走其工作流）
-- 系统现状：[docs/wiki/00-变更日志.md](docs/wiki/00-变更日志.md)（结构变化在此留时间线）
 
 ## 目录结构
 

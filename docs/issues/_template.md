@@ -2,11 +2,11 @@
 id: 000
 type: docs
 title: Issue 模板（新建时复制本文件）
-status: template
-priority: -
+status: todo
+priority: P1
 labels: []
 created: 2026-11-15
-updated: 2026-11-15
+updated: 2026-12-23
 assignee: -
 related: []
 ---

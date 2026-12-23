@@ -9,6 +9,13 @@
 本仓是 workspace 布局：根壳承载测试与类型检查，插件包在 `packages/<id>/`（构建 / 发布 /
 安装都以它为单位）。默认含一个插件，`add` 子命令可继续追加，结构无需迁移。
 
+## 文档导航
+
+- 系统现状与演进时间线：[docs/wiki/index.md](docs/wiki/index.md)
+- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
+- 开发规则、不变量与门禁：[AGENTS.md](AGENTS.md)
+- 迭代档案与 issue 索引：[docs/issues/AGENTS.md](docs/issues/AGENTS.md)
+
 ## 安装
 
 **想用**（npm）：
@@ -44,15 +51,16 @@ profile `package.json` 的 `dsh.profile.bundles`（DSH 只认这份名单，裸 
 - **生成**：模型（image-01 / H3-Image）、比例档（W:H）+ 面积档（1K/2K/4K，H3）、精确尺寸（H3，WxH）、
   像素宽高（image-01，512..2048 的 8 倍数）、张数（1..10）、seed / 提示词优化 / AIGC 水印（image-01）、
   提示词增强（H3，默认开）、主体参考（image-01，type=character）、参考图 1..16 张（H3，自动走编辑接口）。
-- **素体设计**：真人比例的**蒙皮人偶**（MakeHuman 基础网格 + 自建骨架，three.js 渲染，GLB 内联），
-  解决图片模型在 **体型 / 动作 / 相机视角**三个维度难控制、难保一致的问题。滑杆调体型（身高 /
-  头身比 / 肩宽 / 胸围 / 腰围 / 臀围 / 四肢粗细 / 臂长 / 腿长，围度走**网格形变**、长度走
-  **骨链缩放**，滑杆所见即所得）；姿势库 8 种（T-pose / A-pose / 站立 / 叉腰 / 行走 / 奔跑 /
-  坐姿 / 跪坐，骨架驱动）；相机景别（全身 / 七分身 / 半身 / 特写）× 方位（正面 / 1/3 侧 /
-  正侧 / 背面）× 俯仰（平视 / 微俯 / 微仰）预设，视口支持拖拽转方位、滚轮推拉。点「拍摄」离屏
-  导出干净 PNG（三点柔光 + 接触阴影，长边 1024/1536/2048 × 比例 1:1/2:3/3:4/9:16）落盘归档
-  （`<outDir>/refs/<refId>/`，ref.json 钉死当次体型 / 关节表 / 相机），参考图列表一键
-  「用作参考图」进生成表单的 H3 参考图（历史档跨会话可直接复用）。
+- **素体设计**：真人比例的**蒙皮人偶**（MakeHuman HM08 网格 + 官方骨架与权重，three.js DQS 渲染，资产经 `readAsset` 下发），
+  解决图片模型在 **体型 / 动作 / 相机视角**三个维度难控制、难保一致的问题。滑杆调体型（身高、
+  性别与胸型、21 项 cm 测量、宏观体型、局部雕刻），morph 联动骨架、质量与能力；姿势库 8 种
+  （T-pose / A-pose / 站立 / 叉腰 / 行走 / 奔跑 / 坐姿 / 跪坐）由全身 XPBD 物理求解器与
+  解剖约束驱动，并支持连续动捕片段按当前体型重定向；相机景别（全身 / 七分身 / 半身 / 特写）
+  × 方位（正面 / 1/3 侧 / 正侧 / 背面）× 俯仰（平视 / 微俯 / 微仰）预设，视口支持拖拽转
+  方位、滚轮推拉。点「拍摄」离屏导出干净 PNG（三点柔光 + 接触阴影，长边 1024/1536/2048 ×
+  比例 1:1/2:3/3:4/9:16）落盘归档（`<outDir>/refs/<refId>/`，ref.json 钉死当次体型 /
+  关节表 / 意图目标 / 相机），参考图列表一键「用作参考图」进生成表单的 H3 参考图（历史档
+  跨会话可直接复用）。
 - **结果**：缩略图画廊（点开 lightbox 放大）、每张带实际尺寸与 `revised_prompt`（可展开），
   勾选 2..4 张进入并排对比视图。
 - **历史**：每轮生成落一个运行目录（`<outDir>/<runId>/`，图片 + `run.json` 清单），
@@ -65,31 +73,32 @@ profile `package.json` 的 `dsh.profile.bundles`（DSH 只认这份名单，裸 
 
 ### 素体模型（资产与骨架）
 
-素体是**真人比例的蒙皮人偶**：MakeHuman 基础网格（CC0，文件头写明 2020 年以 CC0 释出）
-+ 本仓自建的 28 骨骨架 + 蒙皮权重，构建期内联成 base64 进 client bundle。
+素体是**真人比例的蒙皮人偶**：MakeHuman HM08 基础网格 + 官方 `default.mhskel` 骨架与
+`default_weights.mhw` 权重（均为 CC0）。构建产物是 `assets/mannequin-body.glb` 与
+morph 数据（`.bin` + manifest），**不内联进 client bundle**，运行期经 host 的
+`readAsset` Remote 按白名单下发。
 
-- **资产流水线**（三步，都在 `packages/dsh-image-design/scripts/`）：
-  1. `fetch-makehuman-base.mjs`：按**钉死的 commit** 拉源网格（上游随时可能改网格）
-     → `assets/makehuman-base.obj`；
-  2. `build-mannequin-body.mjs`：只取 `body` 组的面（丢掉 helper / 关节辅助球），用
-     `joint-*` 辅助球的球心摆骨，按「顶点→骨段距离」算蒙皮权重（前 4 根归一 + 邻域平滑），
-     写出带蒙皮的 `assets/mannequin-body.glb`（POSITION / NORMAL / JOINTS_0 / WEIGHTS_0 + skin）；
-  3. `generate-mannequin-glb.mjs`：GLB → base64 模块（构建期自动跑）。
+- **资产流水线**（脚本在 `packages/dsh-image-design/scripts/`）：
+  1. `fetch-makehuman-base.mjs`：按钉死 commit 拉源网格 → `assets/makehuman-base.obj`；
+  2. `fetch-makehuman-rig.mjs`：拉官方骨架与权重 → `assets/makehuman-rig/`；
+  3. `build-mannequin-body.mjs`：取 `body` 组的面，按官方骨架子集与权重构建
+     `assets/mannequin-body.glb`（POSITION / NORMAL / JOINTS_0 / WEIGHTS_0 + skin）；
+  4. `fetch-makehuman-morphs.mjs` + `build-mannequin-morphs.mjs`：生成 184 个 morph
+     的稀疏位移二进制与 manifest（含 21 项测量的顶点环与 `baseCm`）。
 - **顶点属性不许交错**：gltf-transform 默认的 interleaved 布局会把 JOINTS_0（UNSIGNED_SHORT）
-  与 POSITION / NORMAL / WEIGHTS_0（FLOAT）混进同一个 bufferView —— glTF 不允许（同一视图内
+  与 POSITION / NORMAL / WEIGHTS_0（FLOAT）混进同一个 bufferView，glTF 不允许（同一视图内
   componentType 必须一致），three.js 读出来蒙皮索引全是顶点坐标，模型直接散架。构建脚本用
   `VertexLayout.SEPARATE` 分视图，`tests/mannequin-asset.spec.ts` 守着这条。
-- **体型参数怎么落地**：躯干是**跨骨平滑蒙皮**的，只缩放脊柱那几根骨围度几乎看不出来
-  （「滑杆形同虚设」的根因）。所以体型一律改**顶点 / 骨链**：
-  - 围度类（胸 / 腰 / 臀 / 肩宽）走**沿身体轴的 1D 剖面**：一串控制点（骨盆 / 胯腰 / 腰 / 肋 /
-    胸 / 肩），每个滑杆只管自己的控制点，点间单调三次插值，胸动不了腰，腰动不了臀；
-  - 区域限定用**蒙皮权重软遮罩**（按顶点最大骨权重归一），边界处处连续，不会在髋部留硬边；
-  - 四肢粗细走**整条肢体链一次径向放大**（关节位置不动，关节处不叠出「护膝」）；
-  - 肩宽走上臂骨的横向偏移；臂长 / 腿长走**骨链局部位移缩放**（关节跟着走，长度真的变）。
-- **骨架语义**：28 根骨，局部旋转全是单位阵 → 骨的朝向就是世界朝向，姿势欧拉按世界轴书写；
-  绑定姿态就是 A-pose（手臂自然下垂约 40°），所以不需要「落臂补偿」。角色左 = +x，面朝 +z。
-- **开发期离线验姿势**：`scripts/preview-body.mjs` 在 Node 里读 GLB 做蒙皮 + 软件光栅出 PNG
-  （`GRID=1` 出全部姿势拼图），并打印关节点世界坐标 —— 调姿势用数字对齐，不靠截图猜。
+- **体型参数怎么落地**：体型走 MakeHuman morph 管线（`shape3.ts`：macrodetails 全族 +
+  性别与胸型 + 21 项 cm 测量求解 + 局部雕刻），morph 覆盖全部 19158 个顶点（含关节
+  立方体），`rig.rebindRig` 按关节顶点组质心重算关节中心，骨架跟随体型；身高走外层整体
+  缩放，体段质量、惯量与能力参数（`mass.ts` / `capability.ts`）随形变后的网格重算。
+- **骨架语义**：官方骨架子集（含脊柱、锁骨、肩胛、扭转骨、指骨、趾骨），21 个驱动关节
+  （`JOINT_NAMES`）导出欧拉表；绑定姿态为 A-pose。渲染默认走 CPU DQS 蒙皮（`dqs.ts`，
+  `RENDER_SKIN_MODE = 'dqs'`），LBS 保留为回退路径；膝 / 肘 1D 与肩 / 髋球窝矫正场
+  和肌肉隆起场叠加在 bind 几何上。
+- **开发期离线验姿势**：`scripts/preview-mannequin.mjs` 直接调用求解器，在 Node 里读资产
+  做蒙皮 + 软件光栅出 PNG，并打印关节点世界坐标。
 
 ### 动捕样本（CMU，意图片段的重定向源）
 
@@ -190,14 +199,19 @@ src/client/ImageDesignIcon.tsx 清单条目图标（读生成的 icon-art，data
 src/client/generated/icon-art.ts 图标美术生成物（由 icon.svg 生成，勿手改）
 src/client/App.tsx   面板本体（侧栏导航 + 表单 / 画廊 / 对比浮层 / 历史视图）
 src/client/MannequinView.tsx 素体视图（视口 + 体型滑杆 / 姿势 / 机位 / 拍摄 / 参考图列表）
-src/client/mannequin/body.ts  体型参数面 + 参数→形变指令（围度剖面 / 肢体链 / 骨链长度）
-src/client/mannequin/shape.ts 网格形变（1D 围度剖面 + 软遮罩空间场 + 胸廓双峰）
-src/client/mannequin/rig.ts   骨架装配层（关节↔骨名映射、世界系级联姿势合成）
-src/client/mannequin/poses.ts 姿势库（8 种，关节欧拉角表）
+src/client/mannequin/body.ts 骨架命名与 21 个驱动关节语义
+src/client/mannequin/shape3.ts 三层 morph 引擎（性别基 → 胸型 → 雕刻 → 测量）
+src/client/mannequin/measure.ts 21 项人体测量求解
+src/client/mannequin/solver.ts 意图 → 物理 / 约束 / IK 求解（旧补丁层参考实现）
+src/client/mannequin/engine/ 全身 XPBD 物理引擎与 EnginePoseSolver
+src/client/mannequin/rig.ts   骨架绑定层（关节↔骨名映射、rebindRig、级联姿势合成）
+src/client/mannequin/poses.ts 姿势库（8 种回归基准关节表）
+src/client/mannequin/targets.ts 8 预设的高层意图目标（按体型换算）
 src/client/mannequin/camera.ts 景别 × 方位 × 俯仰机位预设
 src/client/mannequin/capture.ts 影棚灯光与离屏导出
-src/client/mannequin/viewer.ts 素体视口（GLB 加载、骨架绑定、轨道交互、拍摄）
-src/client/generated/mannequin-glb.ts 素体资产内联生成物（由 assets/xbot.glb 生成，勿手改）
+src/client/mannequin/corrective.ts 膝 / 肘 / 肩 / 髋矫正位移场
+src/client/mannequin/dqs.ts 双四元数蒙皮（CPU 渲染路径）
+src/client/mannequin/viewer.ts 素体视口（资产加载、骨架绑定、物理推进、拍摄）
 src/client/api.ts    Remote 信封解包（{ok,value} → 裸值，!ok 抛错）
 src/client/state.ts  极小 observable store + useSyncExternalStore
 src/client/panel-css.ts  样式注入器（idi- 自有类 + img- 复制件按依赖序拼接）
@@ -207,12 +221,15 @@ locale/*.json       展示元数据（meta.title / meta.description）
 icon.svg            插件图标（≤ 256 KiB）
 tsconfig.typert.json  typert face program（生成器解析本包源码用）
 tests/              bundle 形态守卫 / client 边界护栏 / 自身用例
-assets/makehuman-base.obj 素体源网格（MakeHuman base，CC0，钉死 commit 拉取）
-assets/mannequin-body.glb  素体资产（源网格 + 自建骨架 + 蒙皮权重的构建产物）
+assets/makehuman-base.obj 素体源网格（MakeHuman HM08，CC0，钉死 commit 拉取）
+assets/makehuman-rig/ 官方骨架与蒙皮权重（CC0）
+assets/mannequin-body.glb  素体构建产物（源网格 + 官方骨架子集 + 官方权重）
+assets/mannequin-morphs.bin / .json 体型 morph 位移与 manifest
 scripts/fetch-makehuman-base.mjs   拉源网格（钉 commit）
-scripts/build-mannequin-body.mjs   源网格 → 骨架 + 蒙皮权重 → GLB
-scripts/generate-mannequin-glb.mjs 资产 → 内联 base64 生成物（构建期跑）
-scripts/preview-body.mjs           开发期离线预览（蒙皮 + 软件光栅 + 关节点坐标）
+scripts/fetch-makehuman-rig.mjs    拉官方骨架与权重
+scripts/build-mannequin-body.mjs   源网格 + 官方骨架 / 权重 → GLB
+scripts/fetch-makehuman-morphs.mjs / build-mannequin-morphs.mjs 生成 morph 数据
+scripts/preview-mannequin.mjs      开发期离线预览（直接调用求解器 + 软件光栅）
 tsconfig.host.json    typert 生成器的 workspace 聚合配置（registration + paths 重定向）
 packages/protocol/  协议声明源 submodule（dreamariner/dsh-typert-protocol）
 ```

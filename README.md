@@ -83,7 +83,7 @@ morph 数据（`.bin` + manifest），**不内联进 client bundle**，运行期
   2. `fetch-makehuman-rig.mjs`：拉官方骨架与权重 → `assets/makehuman-rig/`；
   3. `build-mannequin-body.mjs`：取 `body` 组的面，按官方骨架子集与权重构建
      `assets/mannequin-body.glb`（POSITION / NORMAL / JOINTS_0 / WEIGHTS_0 + skin）；
-  4. `fetch-makehuman-morphs.mjs` + `build-mannequin-morphs.mjs`：生成 184 个 morph
+  4. `fetch-makehuman-morphs.mjs` + `build-mannequin-morphs.mjs`：生成 234 个 morph
      的稀疏位移二进制与 manifest（含 21 项测量的顶点环与 `baseCm`）。
 - **顶点属性不许交错**：gltf-transform 默认的 interleaved 布局会把 JOINTS_0（UNSIGNED_SHORT）
   与 POSITION / NORMAL / WEIGHTS_0（FLOAT）混进同一个 bufferView，glTF 不允许（同一视图内
